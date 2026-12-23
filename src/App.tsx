@@ -32,6 +32,16 @@ import { PhotosModal } from './components/PhotosModal';
 import { CompanionModal } from './components/CompanionModal';
 import { ExportModal } from './components/ExportModal';
 
+/** Campos donde se escribe texto; los deslizadores y selectores de color no cuentan. */
+function isTextField(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA' || el.isContentEditable) return true;
+  return (
+    el.tagName === 'INPUT' &&
+    !['range', 'color', 'file', 'checkbox', 'radio', 'button'].includes((el as HTMLInputElement).type)
+  );
+}
+
 function makeInitialPhotos(): PhotoSlotData[] {
   return PHOTO_SLOT_TEMPLATES.map((t) => ({
     ...t,
@@ -130,19 +140,15 @@ export default function App() {
   // Keyboard shortcuts: H toggle dock, 1-4 camera presets, Escape close modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
+      if (e.key === 'Escape' && activeModal !== 'none') {
+        setActiveModal('none');
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || isTextField(e.target as HTMLElement | null)) {
         return;
       }
 
-      if (e.key === 'Escape' && activeModal !== 'none') {
-        setActiveModal('none');
-      } else if (e.key.toLowerCase() === 'h' && activeModal === 'none') {
+      if (e.key.toLowerCase() === 'h' && activeModal === 'none') {
         setSettings((prev) => ({ ...prev, dockOpen: !prev.dockOpen }));
       } else if (activeModal === 'none') {
         if (e.key === '1') engineRef.current?.setCameraPreset('full');
@@ -258,7 +264,7 @@ export default function App() {
               `${cleanUrl}${st.modelUrl}`,
               `smplx-mica-${started.id}.glb`
             );
-            showToast('Reconstrucción SMPL-X + MICA cargada en el visor 3D.');
+            showToast('Reconstrucción corporal SMPL-X cargada en el visor 3D.');
             setActiveModal('none');
           } else if (st.status === 'failed') {
             setIsSubmitting(false);
@@ -366,14 +372,17 @@ export default function App() {
       }`}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!isDraggingFile) setIsDraggingFile(true);
+        // En la ventana de fotos, cada casilla gestiona su propio arrastre
+        if (activeModal !== 'photos' && !isDraggingFile) setIsDraggingFile(true);
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDraggingFile(false);
+        // relatedTarget es null al salir de la ventana y un hijo al moverse por dentro
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setIsDraggingFile(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
         setIsDraggingFile(false);
+        if (activeModal === 'photos') return;
         const file = e.dataTransfer.files?.[0];
         if (file) handleImportFile(file);
       }}

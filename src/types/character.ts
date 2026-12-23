@@ -165,7 +165,7 @@ export const PHOTO_SLOT_TEMPLATES: Omit<
   {
     id: 'body_side',
     label: 'Perfil lateral',
-    hint: 'Misma distancia focal para estimar volumen',
+    hint: 'Mirando a la izquierda de la foto, a la misma distancia',
     required: false,
   },
   {
