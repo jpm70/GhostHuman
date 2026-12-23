@@ -10,6 +10,7 @@ import {
   createHairCardAlphaTexture,
   createHairStrandTexture,
 } from './proceduralTextures';
+import { layerTopOverBottom } from './garmentLayers';
 
 type Span = [number, number];
 
@@ -356,6 +357,48 @@ function createTintedHairTexture(
   return tex;
 }
 
+interface ZoneMask {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  values: Uint8Array;
+}
+
+const zoneMaskCache = new WeakMap<HTMLImageElement, ZoneMask>();
+
+/** Lee cada máscara una sola vez y guarda solo el rectángulo que contiene la zona pintada. */
+function getZoneMask(maskImg: HTMLImageElement, sctx: CanvasRenderingContext2D): ZoneMask {
+  const cached = zoneMaskCache.get(maskImg);
+  if (cached) return cached;
+
+  const { width: cw, height: ch } = sctx.canvas;
+  sctx.globalCompositeOperation = 'source-over';
+  sctx.clearRect(0, 0, cw, ch);
+  sctx.drawImage(maskImg, 0, 0, cw, ch);
+  const px = sctx.getImageData(0, 0, cw, ch).data;
+
+  let x0 = cw, y0 = ch, x1 = -1, y1 = -1;
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      if (px[(y * cw + x) * 4] < 8) continue;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  const w = Math.max(0, x1 - x0 + 1);
+  const h = Math.max(0, y1 - y0 + 1);
+  const values = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) values[y * w + x] = px[((y + y0) * cw + x + x0) * 4]; // JPEG gris: R==G==B
+  }
+  const mask: ZoneMask = { x: x0, y: y0, w, h, values };
+  zoneMaskCache.set(maskImg, mask);
+  return mask;
+}
+
 /**
  * Helper to convert a grayscale mask image into a tinted layer on a 2048x2048 canvas.
  */
@@ -368,33 +411,28 @@ function paintZoneMask(
   composite: GlobalCompositeOperation = 'source-over'
 ): void {
   if (alpha <= 0.005) return;
-  const w = scratchCanvas.width;
-  const h = scratchCanvas.height;
-  const sctx = scratchCanvas.getContext('2d')!;
+  const sctx = scratchCanvas.getContext('2d', { willReadFrequently: true })!;
+  const mask = getZoneMask(maskImg, sctx);
+  if (mask.w === 0) return;
 
-  sctx.globalCompositeOperation = 'source-over';
-  sctx.clearRect(0, 0, w, h);
-  sctx.drawImage(maskImg, 0, 0, w, h);
-
-  // Convert luminance mask into alpha channel via ImageData on cached scratch size
-  const id = sctx.getImageData(0, 0, w, h);
+  // Convert luminance mask into alpha channel
+  const id = sctx.createImageData(mask.w, mask.h);
   const px = id.data;
   const col = new THREE.Color(fillCss);
   const tr = Math.round(col.r * 255);
   const tg = Math.round(col.g * 255);
   const tb = Math.round(col.b * 255);
   for (let i = 0; i < px.length; i += 4) {
-    const m = px[i]; // JPEG mask is grayscale (R==G==B)
-    if (m < 8) {
-      px[i + 3] = 0;
-    } else {
+    const m = mask.values[i >> 2];
+    if (m >= 8) {
       px[i] = tr;
       px[i + 1] = tg;
       px[i + 2] = tb;
       px[i + 3] = Math.round(m * alpha);
     }
   }
-  sctx.putImageData(id, 0, 0);
+  sctx.clearRect(0, 0, scratchCanvas.width, scratchCanvas.height);
+  sctx.putImageData(id, mask.x, mask.y);
 
   targetCtx.save();
   targetCtx.globalCompositeOperation = composite;
@@ -714,7 +752,7 @@ export class Mpfb2HumanBuilder {
 
     const W = targetCanvas.width;
     const H = targetCanvas.height;
-    const ctx = targetCanvas.getContext('2d')!;
+    const ctx = targetCanvas.getContext('2d', { willReadFrequently: true })!;
 
     // 1) Draw genuine 2K CC0 photographic MakeHuman skin base
     ctx.globalCompositeOperation = 'source-over';
@@ -740,13 +778,18 @@ export class Mpfb2HumanBuilder {
     const scaleG = tg * lumLift * 255;
     const scaleB = tb * lumLift * 255;
 
+    // Cada canal solo tiene 256 entradas posibles: se calculan una vez en lugar de por píxel
+    const toneLut = (invRef: number, scale: number) =>
+      Uint8Array.from({ length: 256 }, (_, v) =>
+        Math.min(255, Math.max(0, Math.round(Math.pow(Math.min(1.6, v * invRef), 0.92) * scale)))
+      );
+    const lutR = toneLut(invRefR, scaleR);
+    const lutG = toneLut(invRefG, scaleG);
+    const lutB = toneLut(invRefB, scaleB);
     for (let i = 0; i < d.length; i += 4) {
-      const nr = Math.min(1.6, d[i] * invRefR);
-      const ng = Math.min(1.6, d[i + 1] * invRefG);
-      const nb = Math.min(1.6, d[i + 2] * invRefB);
-      d[i] = Math.min(255, Math.max(0, Math.round(Math.pow(nr, 0.92) * scaleR)));
-      d[i + 1] = Math.min(255, Math.max(0, Math.round(Math.pow(ng, 0.92) * scaleG)));
-      d[i + 2] = Math.min(255, Math.max(0, Math.round(Math.pow(nb, 0.92) * scaleB)));
+      d[i] = lutR[d[i]];
+      d[i + 1] = lutG[d[i + 1]];
+      d[i + 2] = lutB[d[i + 2]];
     }
     ctx.putImageData(imgData, 0, 0);
 
@@ -1411,9 +1454,9 @@ export class Mpfb2HumanBuilder {
       inflation: number,
       mat: THREE.Material,
       name: string
-    ) => {
+    ): THREE.SkinnedMesh | null => {
       const idx = assets.garmentIndices[key];
-      if (!idx || idx.length === 0) return;
+      if (!idx || idx.length === 0) return null;
 
       // Compact vertex subset used by this garment
       const used = new Map<number, number>();
@@ -1461,24 +1504,27 @@ export class Mpfb2HumanBuilder {
       mesh.frustumCulled = false;
       mesh.bind(skeleton, bindIdentity);
       root.add(mesh);
+      return mesh;
     };
+
+    let bottomMesh: THREE.SkinnedMesh | null = null;
+    let topMesh: THREE.SkinnedMesh | null = null;
 
     if (params.clothing.bottom === 'trousers') {
       const mat = makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing');
       const loadedTrousers = this.extrasCache.get('trousers');
       if (loadedTrousers) {
-        root.add(
-          this.buildCc0AddonMesh(loadedTrousers, srcPos, skeleton, bindIdentity, mat, {
-            name: 'MPFB2_Trousers',
-            inflation: 0.0028,
-          })
-        );
+        bottomMesh = this.buildCc0AddonMesh(loadedTrousers, srcPos, skeleton, bindIdentity, mat, {
+          name: 'MPFB2_Trousers',
+          inflation: 0.0028,
+        });
+        root.add(bottomMesh);
       } else {
         if (this.extrasMeta?.items?.trousers) void this.loadExtra('trousers');
-        addGarmentShell('bottom_trousers', 0.0085, mat, 'MPFB2_bottom_trousers');
+        bottomMesh = addGarmentShell('bottom_trousers', 0.0085, mat, 'MPFB2_bottom_trousers');
       }
     } else if (params.clothing.bottom === 'base') {
-      addGarmentShell(
+      bottomMesh = addGarmentShell(
         'bottom_base',
         0.0055,
         makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing'),
@@ -1496,15 +1542,14 @@ export class Mpfb2HumanBuilder {
             : 'tshirt_male';
       const loadedTop = this.extrasCache.get(extraId);
       if (loadedTop) {
-        root.add(
-          this.buildCc0AddonMesh(loadedTop, srcPos, skeleton, bindIdentity, mat, {
-            name: `MPFB2_${extraId}`,
-            inflation: params.clothing.top === 'jacket' ? 0.0032 : 0.0024,
-          })
-        );
+        topMesh = this.buildCc0AddonMesh(loadedTop, srcPos, skeleton, bindIdentity, mat, {
+          name: `MPFB2_${extraId}`,
+          inflation: params.clothing.top === 'jacket' ? 0.0032 : 0.0024,
+        });
+        root.add(topMesh);
       } else {
         if (this.extrasMeta?.items?.[extraId]) void this.loadExtra(extraId);
-        addGarmentShell(
+        topMesh = addGarmentShell(
           params.clothing.top === 'jacket' ? 'top_jacket' : 'top_tshirt',
           params.clothing.top === 'jacket' ? 0.0155 : 0.0115,
           mat,
@@ -1512,13 +1557,15 @@ export class Mpfb2HumanBuilder {
         );
       }
     } else if (params.clothing.top === 'base') {
-      addGarmentShell(
+      topMesh = addGarmentShell(
         'top_base',
         0.0065,
         makeFabricMat(params.clothing.topColor, params.clothing.topFinish, 'clothing'),
         'MPFB2_top_base'
       );
     }
+
+    if (topMesh && bottomMesh) layerTopOverBottom(topMesh.geometry, bottomMesh.geometry);
 
     if (params.clothing.shoes !== 'none') {
       const isBoots = params.clothing.shoes === 'boots';
@@ -2087,8 +2134,6 @@ export class Mpfb2HumanBuilder {
         }
       }
     });
-    this.leftEyeMesh = null;
-    this.rightEyeMesh = null;
   }
 
   public dispose(): void {
