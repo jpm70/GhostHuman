@@ -176,7 +176,7 @@ export const CompanionModal: React.FC<CompanionModalProps> = ({
               <tbody>
                 <tr className={`border-b ${divider}`}>
                   <td className="px-3.5 py-2">1. Proporciones 2D</td>
-                  <td className="px-3.5 py-2 text-[#9ca3af]">MediaPipe Pose (opcional)</td>
+                  <td className="px-3.5 py-2 text-[#9ca3af]">MediaPipe Pose</td>
                   <td className="px-3.5 py-2 font-mono">CPU</td>
                   <td className="px-3.5 py-2 text-right font-mono tabular-nums">~0.0 GB</td>
                 </tr>

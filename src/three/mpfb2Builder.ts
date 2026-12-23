@@ -10,7 +10,7 @@ import {
   createHairCardAlphaTexture,
   createHairStrandTexture,
 } from './proceduralTextures';
-import { layerTopOverBottom } from './garmentLayers';
+import { layerTopOverBottom, tuckBodyUnder } from './garmentLayers';
 
 type Span = [number, number];
 
@@ -462,7 +462,11 @@ function createHairCardGeometry(
   return geo;
 }
 
+const UNIT_AXES: readonly number[] = [1, 1, 1];
+const BUST_AXIS_SCALE: readonly number[] = [1, 0.35, 1.15];
+
 export class Mpfb2HumanBuilder {
+  private chestVertices: number[] | null = null;
   private assets: LoadedMpfb2Assets | null = null;
   private loadingPromise: Promise<void> | null = null;
   private maxAnisotropy: number;
@@ -950,10 +954,23 @@ export class Mpfb2HumanBuilder {
     return tex;
   }
 
+  /** Vértices de la piel del pecho, los que mueve el deslizador «Pecho». */
+  private getChestVertices(): number[] {
+    if (this.chestVertices) return this.chestVertices;
+    const { bodySrcVertIndices, morphViews } = this.assets!;
+    const zone = new Set([...morphViews.bust_incr.indices, ...morphViews.pec_incr.indices]);
+    this.chestVertices = [];
+    bodySrcVertIndices.forEach((src, i) => {
+      if (zone.has(src)) this.chestVertices!.push(i);
+    });
+    return this.chestVertices;
+  }
+
   private applyMorphDelta(
     srcPos: Float32Array,
     morphName: string,
-    weight: number
+    weight: number,
+    axisScale: readonly number[] = UNIT_AXES
   ): void {
     if (Math.abs(weight) < 0.002) return;
     const m = this.assets!.morphViews[morphName];
@@ -962,9 +979,9 @@ export class Mpfb2HumanBuilder {
     for (let i = 0; i < indices.length; i++) {
       const vi = indices[i] * 3;
       const di = i * 3;
-      srcPos[vi] += deltas[di] * weight;
-      srcPos[vi + 1] += deltas[di + 1] * weight;
-      srcPos[vi + 2] += deltas[di + 2] * weight;
+      srcPos[vi] += deltas[di] * weight * axisScale[0];
+      srcPos[vi + 1] += deltas[di + 1] * weight * axisScale[1];
+      srcPos[vi + 2] += deltas[di + 2] * weight * axisScale[2];
     }
   }
 
@@ -1007,19 +1024,18 @@ export class Mpfb2HumanBuilder {
 
     applySym('shoulders_incr', 'shoulders_decr', params.body.shoulders);
 
-    // Anatomically clean chest/bust routing (verified zero back inflation):
-    // - feminine uses MPFB2 breast cup targets (maxcup/mincup, back verts = 0)
-    // - masculine/neutral uses pectoral muscle targets (back verts = 0)
-    if (params.body.archetype === 'feminine') {
-      applySym('bust_incr', 'bust_decr', params.body.chest, 0.95);
-      if (params.body.chest > 0) {
-        this.applyMorphDelta(srcPos, 'frontchest_incr', params.body.chest * 0.22);
-      }
-    } else {
-      applySym('pec_incr', 'pec_decr', params.body.chest, 0.95);
-      if (params.body.chest > 0) {
-        this.applyMorphDelta(srcPos, 'frontchest_incr', params.body.chest * 0.3);
-      }
+    // Pecho: volumen de busto en la figura femenina, pectorales en la masculina y una mezcla
+    // suave en la neutra, que si no parece musculada al subir el deslizador.
+    const chest = params.body.chest;
+    const bustShare = { feminine: 1, neutral: 0.6, masculine: 0 }[params.body.archetype];
+    if (chest > 0) {
+      // El target original (maxcup) cae mucho más de lo que avanza: se frena la caída
+      this.applyMorphDelta(srcPos, 'bust_incr', chest * 0.85 * bustShare, BUST_AXIS_SCALE);
+      this.applyMorphDelta(srcPos, 'pec_incr', chest * 0.95 * (1 - bustShare));
+      this.applyMorphDelta(srcPos, 'frontchest_incr', chest * 0.3 * (1 - bustShare));
+    } else if (chest < 0) {
+      this.applyMorphDelta(srcPos, 'bust_decr', -chest * 0.95 * bustShare);
+      this.applyMorphDelta(srcPos, 'pec_decr', -chest * 0.95 * (1 - bustShare));
     }
 
     // Re-packed waist targets use front stomach_tone + pure lateral torso_scale_horiz (maxBackDZ = 0)
@@ -1565,6 +1581,7 @@ export class Mpfb2HumanBuilder {
       );
     }
 
+    if (topMesh) tuckBodyUnder(bodyGeo, topMesh.geometry, this.getChestVertices());
     if (topMesh && bottomMesh) layerTopOverBottom(topMesh.geometry, bottomMesh.geometry);
 
     if (params.clothing.shoes !== 'none') {

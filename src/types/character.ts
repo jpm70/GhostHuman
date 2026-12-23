@@ -105,8 +105,7 @@ export type PhotoSlotId =
   | 'face_front'
   | 'face_three_quarter'
   | 'body_front'
-  | 'body_side'
-  | 'body_back';
+  | 'body_side';
 
 export interface PhotoSlotData {
   id: PhotoSlotId;
@@ -166,12 +165,6 @@ export const PHOTO_SLOT_TEMPLATES: Omit<
     id: 'body_side',
     label: 'Perfil lateral',
     hint: 'Mirando a la izquierda de la foto, a la misma distancia',
-    required: false,
-  },
-  {
-    id: 'body_back',
-    label: 'Espalda completa',
-    hint: 'Mejora la textura posterior y proporción dorsal',
     required: false,
   },
 ];

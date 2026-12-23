@@ -10,7 +10,7 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
 - Malla base real **MPFB2 / MakeHuman `hm08`** (`13 380` vértices fuente) con **esqueleto de 53 huesos** y **respaldo procedural** conmutable en vivo desde *Pose y luz*.
 - Arquetipos **Neutra**, **Masculina** y **Femenina**.
 - Deslizadores de **Altura** (150–200 cm), **Complexión**, **Musculatura**, **Hombros**, **Pecho**, **Cintura**, **Cadera**, **Brazos** y **Piernas**.
-- Deformaciones anatómicas corregidas (`bust_incr`/`bust_decr` en arquetipo femenino, `pec_incr`/`pec_decr` en masculino/neutro, cintura frontal/lateral y cadera lateral sin inflar la espalda).
+- Deformaciones anatómicas corregidas (`bust_incr`/`bust_decr` en arquetipo femenino, `pec_incr`/`pec_decr` en masculino y una mezcla de ambos en neutro, cintura frontal/lateral y cadera lateral sin inflar la espalda).
 - Cálculo automático de **10 parámetros `smplxBetas`** y medidas antropométricas estimadas.
 
 ### Rostro, expresiones y piel 2K (`Rostro`)
@@ -112,7 +112,7 @@ GhostHuman funciona **de forma completamente independiente en el navegador** sin
 Si quieres reconstruir una malla 3D desde fotografías en tu propia GPU:
 
 1. Abre la pestaña **Servidor local** en la barra superior.
-2. Descarga el paquete ZIP generado en cliente (incluye servidor FastAPI, envoltorio `mica_runner.py` y `texture_baker.py` con proyección multivista).
+2. Descarga el paquete ZIP generado en cliente (incluye servidor FastAPI, envoltorio `mica_runner.py` y `texture_baker.py` con proyección multivista; la espalda se deduce de la foto frontal).
 3. Configura en tu máquina local los pesos externos de **SMPL-X**, **MICA** (`./models/mica/mica.tar` + `./external/MICA`) y **FLAME2020** (`./models/FLAME2020/generic_model.pkl`).
 4. Ejecuta el servidor (por defecto en `http://127.0.0.1:8765`), pulsa **Probar conexión** y lanza trabajos desde la pestaña **Fotos**.
 
@@ -176,5 +176,6 @@ Abre `http://localhost:3000` en un navegador con soporte WebGL2.
 
 ## Atribución y licencias
 
+- **Código:** © 2026 José Pérez. Todos los derechos reservados; no se permite reutilizarlo sin autorización (ver [LICENSE.txt](LICENSE.txt)).
 - Los modelos y texturas incluidos en `public/assets/mpfb2/` proceden de la comunidad **MakeHuman / MPFB2** bajo licencia **CC0 1.0 Universal (Dominio público)**.
 - El servidor local opcional se conecta a proyectos/modelos externos (**SMPL-X**, **MICA**, **FLAME2020**) cuyos pesos **no** se incluyen en este repositorio y están sujetos a sus respectivas licencias originales.
