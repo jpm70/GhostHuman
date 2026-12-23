@@ -1,0 +1,6 @@
+{
+  "name": "Humanoit Local Studio",
+  "description": "Editor 3D de personajes paramétricos con soporte para reconstrucción local SMPL-X + MICA optimizado para GPU de 8 GB VRAM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
