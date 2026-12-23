@@ -1,6 +1,6 @@
 # GhostHuman
 
-Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes humanos en el navegador. Utiliza geometría anatómica real **CC0 de MakeHuman / MPFB2 (`hm08`)**, texturas fotográficas de piel en **2K**, cabello, cejas, ropa y calzado `.mhclo`, y se integra opcionalmente con un servidor local Python/FastAPI para reconstrucción 3D desde fotografías (**SMPL-X + MICA FLAME2020**) sin APIs de pago.
+Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes humanos en el navegador. Utiliza geometría anatómica real **CC0 de MakeHuman / MPFB2 (`hm08`)**, texturas fotográficas de piel en **2K**, cabello, cejas, ropa y calzado `.mhclo`, y puede llevar la cara, las proporciones y los colores de unas **fotos** a la figura sin salir del navegador. De forma opcional se integra con un servidor local Python/FastAPI para reconstrucción 3D (**SMPL-X + MICA FLAME2020**), sin APIs de pago.
 
 ---
 
@@ -20,6 +20,13 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
 - **Render fluido**: previsualización instantánea en `1024×1024` al arrastrar controles y refinamiento automático a `2048×2048` (~220 ms tras soltar).
 - **Cejas reales CC0** (`eyebrow001`) con transparencia suave y tintado automático según el cabello.
 - **Ojos fotográficos** (`eye_iris.png`) con cambio de color de iris en vivo y micro-movimientos oculares sutiles cuando la respiración está activa.
+
+### Tu figura a partir de fotos (`Fotos`)
+- **Rostro frontal** (basta con esta, o con una de cuerpo entero): ajusta la forma de la cara comparando la foto con la propia figura y pasa la piel fotográfica a un mapa 4K, retirando la luz de la foto. También toma los colores de ojos y pelo.
+- **Rostro tres cuartos**: mejora el perfil y los laterales. **Cuerpo frontal**: ajusta complexión, hombros, cintura, cadera y brazos, y toma los colores de la ropa.
+- El resultado es la figura de siempre: rostro, pelo, ropa, expresión y pose se siguen editando, y `Rostro → Quitar la cara de la foto` vuelve a la original.
+- Mejor con luz uniforme, expresión seria, sin gafas ni pelo en la cara y con ropa ajustada. La altura y el largo de las piernas no se pueden deducir de una foto: se eligen a mano, igual que el peinado y las prendas.
+- Usa los modelos de detección de **MediaPipe**, incluidos en el proyecto: no hace falta servidor, SMPL-X, MICA ni conexión, y las fotos no salen del equipo.
 
 ### Cabello (`Cabello`)
 6 estilos CC0 reales de MakeHuman ajustados mediante anclajes baricéntricos `.mhclo`:
@@ -65,6 +72,7 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
 ├── .env.example                      # Variables opcionales (no se requieren API keys)
 ├── public/
 │   └── assets/
+│       ├── mediapipe/                # Modelos de detección de cara y postura (~34 MB, Apache 2.0)
 │       └── mpfb2/                    # Assets CC0 empaquetados (~14 MB en total)
 │           ├── mpfb2_meta.json       # Metadatos (53 huesos, 51 morphs, prendas, ojos)
 │           ├── mpfb2_mesh.bin        # Geometría base hm08, pesos skinning y deltas morph
@@ -80,9 +88,20 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
     ├── components/
     │   ├── TopBar.tsx                # Barra superior (Estudio, Fotos, Servidor local, Exportar, Importar 3D)
     │   ├── BottomDock.tsx            # Panel inferior plegable con las 6 pestañas de edición
-    │   ├── PhotosModal.tsx           # Carga de fotos de referencia y overlay sobre el visor
+    │   ├── PhotosModal.tsx           # Fotos: aplicarlas a la figura, referencia en el visor y servidor local
     │   ├── CompanionModal.tsx        # Configuración y descarga del servidor local Python
     │   └── ExportModal.tsx           # Exportación GLB, OBJ, PNG y JSON
+    ├── photo/
+    │   ├── personalize.ts            # Orden de los pasos: de las fotos a los parámetros de la figura
+    │   ├── detect.ts                 # Cara, postura y silueta con MediaPipe
+    │   ├── fitFace.ts                # Ajuste de la cara comparando foto y figura
+    │   ├── faceField.ts              # Deformación suave guiada por los puntos de la cara
+    │   ├── faceLandmarks.json        # Correspondencia entre los puntos y la malla
+    │   ├── pinhole.ts                # Cámara con la que se hizo cada foto
+    │   ├── bakeSkin.ts               # Paso de la foto al mapa de piel 4K
+    │   ├── fitBody.ts                # Proporciones del cuerpo
+    │   ├── colors.ts                 # Colores de ojos, pelo y ropa
+    │   └── skinStore.ts              # Piel guardada en IndexedDB
     ├── three/
     │   ├── studioEngine.ts           # Motor Three.js, cámara, luces, import/export y loop
     │   ├── mpfb2Builder.ts           # Cargador y constructor MPFB2/MakeHuman 2K + addons .mhclo + SSS
@@ -110,13 +129,13 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
 
 ## Servidor local opcional (SMPL-X + MICA FLAME2020)
 
-GhostHuman funciona **de forma completamente independiente en el navegador** sin servidor.  
-Si quieres reconstruir una malla 3D desde fotografías en tu propia GPU:
+GhostHuman funciona **de forma completamente independiente en el navegador** sin servidor, también con fotos.  
+Si además quieres reconstruir una malla 3D desde fotografías en tu propia GPU:
 
 1. Abre la pestaña **Servidor local** en la barra superior.
 2. Descarga el paquete ZIP generado en cliente (incluye servidor FastAPI, envoltorio `mica_runner.py` y `texture_baker.py` con proyección multivista; la espalda se deduce de la foto frontal).
 3. Configura en tu máquina local los pesos externos de **SMPL-X**, **MICA** (`./models/mica/mica.tar` + `./external/MICA`) y **FLAME2020** (`./models/FLAME2020/generic_model.pkl`).
-4. Ejecuta el servidor (por defecto en `http://127.0.0.1:8765`), pulsa **Probar conexión** y lanza trabajos desde la pestaña **Fotos**.
+4. Ejecuta el servidor (por defecto en `http://127.0.0.1:8765`), pulsa **Probar conexión** y usa **Usar el servidor local** en la pestaña **Fotos**.
 
 Pensado para equipos locales con GPU NVIDIA (por ejemplo, portátil con **8 GB VRAM**).
 
@@ -163,7 +182,7 @@ Abre `http://localhost:3000` en un navegador con soporte WebGL2.
 ## Privacidad y almacenamiento local
 
 - **Sin APIs de pago ni claves requeridas**: el editor 3D funciona 100 % en el navegador.
-- **Persistencia local**: el personaje actual, los presets guardados y la URL del servidor local se almacenan únicamente en `localStorage` del navegador (claves `humanoit_studio_*_v1` mantenidas por compatibilidad con presets previos).
+- **Persistencia local**: el personaje actual, los presets guardados y la URL del servidor local se almacenan únicamente en `localStorage` del navegador (claves `humanoit_studio_*_v1` mantenidas por compatibilidad con presets previos). La piel sacada de las fotos se guarda en `IndexedDB`; las fotos originales no se guardan.
 
 ---
 
@@ -172,6 +191,7 @@ Abre `http://localhost:3000` en un navegador con soporte WebGL2.
 - **React 19** + **TypeScript** + **Vite 8**
 - **Tailwind CSS v4**
 - **Three.js 0.188** (`OrbitControls`, `RoomEnvironment`, `GLTFLoader`, `OBJLoader`, `PLYLoader`, `GLTFExporter`, `OBJExporter`)
+- **MediaPipe Tasks Vision 1.5.0** (detección de cara y postura en el navegador)
 - **lucide-react** y **JSZip**
 
 ---
@@ -180,4 +200,5 @@ Abre `http://localhost:3000` en un navegador con soporte WebGL2.
 
 - **Código:** © 2026 José Pérez. Todos los derechos reservados; no se permite reutilizarlo sin autorización (ver [LICENSE.txt](LICENSE.txt)).
 - Los modelos y texturas incluidos en `public/assets/mpfb2/` proceden de la comunidad **MakeHuman / MPFB2** bajo licencia **CC0 1.0 Universal (Dominio público)**.
+- Los modelos de `public/assets/mediapipe/` son de **MediaPipe** (Google), bajo licencia **Apache 2.0**.
 - El servidor local opcional se conecta a proyectos/modelos externos (**SMPL-X**, **MICA**, **FLAME2020**) cuyos pesos **no** se incluyen en este repositorio y están sujetos a sus respectivas licencias originales.

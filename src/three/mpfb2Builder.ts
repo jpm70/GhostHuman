@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   CharacterParams,
+  FaceLikeness,
   FabricFinish,
   PoseId,
   ViewMode,
@@ -8,6 +9,7 @@ import {
 import {
   createHairCardAlphaTexture,
 } from './proceduralTextures';
+import { FaceField, facePointsOn } from '../photo/faceField';
 import { createEyelashGeometry } from './eyelashes';
 import { finishGarmentEdges, layerTopOverBottom, tuckBodyUnder } from './garmentLayers';
 import { applyFabricDetail, applyFuzz, createSurfaceDetail, injectSkinDetail, type SurfaceDetail } from './surfaceDetail';
@@ -419,6 +421,22 @@ function createHairCardGeometry(
 const UNIT_AXES: readonly number[] = [1, 1, 1];
 const BUST_AXIS_SCALE: readonly number[] = [1, 0.35, 1.15];
 
+/** Piel fotográfica de la cara: recorte del mapa de piel, en fracciones de su lado. */
+export interface PhotoSkin {
+  canvas: HTMLCanvasElement;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Malla de la última figura construida, en reposo y en metros, por vértice fuente. */
+export interface FigureRig {
+  positions: Float32Array;
+  /** Metros del mundo por unidad de la malla base. */
+  scale: number;
+}
+
 export class Mpfb2HumanBuilder {
   private assets: LoadedMpfb2Assets | null = null;
   private loadingPromise: Promise<void> | null = null;
@@ -435,6 +453,13 @@ export class Mpfb2HumanBuilder {
   private sssTex: THREE.Texture | null = null;
   private detail: SurfaceDetail;
   private lashGeometry: THREE.BufferGeometry | null = null;
+  private baseSrcPos: Float32Array | null = null;
+  private faceField: FaceField | null = null;
+  private likenessShift: { id: string; body: Float32Array; lashes: Float32Array } | null = null;
+  private photoSkins = new Map<string, PhotoSkin>();
+  /** Mapa de piel 4K: solo se crea si hay piel fotográfica. */
+  private photoAlbedoCanvas: HTMLCanvasElement | null = null;
+  private rig: FigureRig | null = null;
   private eyeTex: THREE.CanvasTexture | null = null;
   private hairCardAlphaTex: THREE.CanvasTexture;
 
@@ -642,11 +667,110 @@ export class Mpfb2HumanBuilder {
     return this.loadingPromise;
   }
 
+  /** Guarda la piel sacada de las fotos para las figuras con ese parecido. */
+  public setPhotoSkin(id: string, skin: PhotoSkin): void {
+    this.photoSkins.clear();
+    this.photoSkins.set(id, skin);
+    this.lastSkinKey = '';
+  }
+
+  public hasPhotoSkin(id: string): boolean {
+    return this.photoSkins.has(id);
+  }
+
+  public get lastRig(): FigureRig | null {
+    return this.rig;
+  }
+
+  public get skinLayout(): { uvs: Float32Array; indices: Uint16Array; sourceOf: Uint16Array } {
+    const { bodyUvs, bodyIndices, bodySrcVertIndices } = this.assets!;
+    return { uvs: bodyUvs, indices: bodyIndices, sourceOf: bodySrcVertIndices };
+  }
+
+  /** Malla base (sin deformar) por vértice fuente. */
+  public getBasePositions(): Float32Array {
+    if (!this.baseSrcPos) {
+      const { meta, bodySrcVertIndices, bodyBasePos } = this.assets!;
+      this.baseSrcPos = new Float32Array(meta.sourceVertCount * 3);
+      bodySrcVertIndices.forEach((src, i) => {
+        for (let a = 0; a < 3; a++) this.baseSrcPos![src * 3 + a] = bodyBasePos[i * 3 + a];
+      });
+    }
+    return this.baseSrcPos;
+  }
+
+  public getFaceField(): FaceField {
+    this.faceField ??= new FaceField(facePointsOn(this.getBasePositions()));
+    return this.faceField;
+  }
+
+  /** Desplazamientos del parecido, calculados una vez por foto. */
+  private getLikenessShift(likeness: FaceLikeness): { body: Float32Array; lashes: Float32Array } {
+    if (this.likenessShift?.id !== likeness.id) {
+      const field = this.getFaceField();
+      this.likenessShift = {
+        id: likeness.id,
+        body: field.evaluate(this.getBasePositions(), likeness.shape, 3),
+        lashes: field.evaluate(this.getLashGeometry().attributes.position.array, likeness.shape, 3),
+      };
+    }
+    return this.likenessShift;
+  }
+
+  private getLashGeometry(): THREE.BufferGeometry {
+    const { lashBasePos, lashIndices, meta } = this.assets!;
+    this.lashGeometry ??= createEyelashGeometry(lashBasePos, lashIndices, meta.leftEyeCenter);
+    return this.lashGeometry;
+  }
+
+  /** Piel sintética con los parámetros dados, sin la foto: sirve para igualar la luz de la foto. */
+  public paintPlainSkin(params: CharacterParams): HTMLCanvasElement {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2048;
+    canvas.height = 2048;
+    this.paintSkin(params, canvas);
+    return canvas;
+  }
+
+  /** Dibuja la foto sobre la piel sintética, teñida si se ha cambiado el tono de piel. */
+  private paintPhotoSkin(params: CharacterParams, likeness: FaceLikeness, target: HTMLCanvasElement): void {
+    const skin = this.photoSkins.get(likeness.id);
+    if (!skin) return;
+    const W = target.width;
+    const w = Math.round(skin.width * W);
+    const h = Math.round(skin.height * W);
+    const patch = document.createElement('canvas');
+    patch.width = w;
+    patch.height = h;
+    const pctx = patch.getContext('2d', { willReadFrequently: true })!;
+    pctx.drawImage(skin.canvas, 0, 0, w, h);
+
+    const now = new THREE.Color(params.face.skinTone).getRGB({ r: 0, g: 0, b: 0 }, THREE.SRGBColorSpace);
+    const then = new THREE.Color(likeness.skinTone).getRGB({ r: 0, g: 0, b: 0 }, THREE.SRGBColorSpace);
+    const warmth = params.face.skinWarmth;
+    const gain = [
+      (now.r / Math.max(0.02, then.r)) * (1 + warmth * 0.085),
+      (now.g / Math.max(0.02, then.g)) * (1 + warmth * 0.015),
+      (now.b / Math.max(0.02, then.b)) * (1 - warmth * 0.11),
+    ];
+    if (gain.some((g) => Math.abs(g - 1) > 0.01)) {
+      const img = pctx.getImageData(0, 0, w, h);
+      const d = img.data;
+      const luts = gain.map((g) => Uint8ClampedArray.from({ length: 256 }, (_, v) => v * g));
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = luts[0][d[i]];
+        d[i + 1] = luts[1][d[i + 1]];
+        d[i + 2] = luts[2][d[i + 2]];
+      }
+      pctx.putImageData(img, 0, 0);
+    }
+    target.getContext('2d')!.drawImage(patch, Math.round(skin.x * W), Math.round(skin.y * W));
+  }
+
   private ensureSkinTextures(params: CharacterParams): {
     albedo: THREE.CanvasTexture;
     roughness: THREE.CanvasTexture;
   } {
-    const assets = this.assets!;
     const key = [
       params.face.skinTone,
       params.face.skinWarmth.toFixed(2),
@@ -654,6 +778,7 @@ export class Mpfb2HumanBuilder {
       params.face.skinRoughness.toFixed(2),
       params.face.lipFullness.toFixed(2),
       params.body.archetype,
+      this.photoSkinOf(params)?.id ?? '',
     ].join('|');
 
     if (
@@ -668,7 +793,7 @@ export class Mpfb2HumanBuilder {
     // Bake at 2K on initial paint or debounced settle; 1K during live slider dragging for smooth feedback
     const useHiRes = this.lastSkinKey === '' || this.pendingHiResSkin;
     this.pendingHiResSkin = false;
-    const targetCanvas = useHiRes ? this.albedoCanvas : this.skinPreviewCanvas;
+    let targetCanvas = useHiRes ? this.albedoCanvas : this.skinPreviewCanvas;
     if (this.skinRefineTimer !== null) {
       window.clearTimeout(this.skinRefineTimer);
       this.skinRefineTimer = null;
@@ -681,6 +806,43 @@ export class Mpfb2HumanBuilder {
       }, 220);
     }
 
+    this.paintSkin(params, targetCanvas);
+    const likeness = this.photoSkinOf(params);
+    if (likeness) {
+      if (useHiRes) {
+        if (!this.photoAlbedoCanvas) {
+          this.photoAlbedoCanvas = document.createElement('canvas');
+          this.photoAlbedoCanvas.width = 4096;
+          this.photoAlbedoCanvas.height = 4096;
+        }
+        this.photoAlbedoCanvas.getContext('2d')!.drawImage(targetCanvas, 0, 0, 4096, 4096);
+        targetCanvas = this.photoAlbedoCanvas;
+      }
+      this.paintPhotoSkin(params, likeness, targetCanvas);
+    }
+    this.paintRoughness(params);
+
+    if (this.skinAlbedoTex) this.skinAlbedoTex.dispose();
+    if (this.skinRoughTex) this.skinRoughTex.dispose();
+
+    this.skinAlbedoTex = new THREE.CanvasTexture(targetCanvas);
+    this.skinAlbedoTex.colorSpace = THREE.SRGBColorSpace;
+    this.skinAlbedoTex.anisotropy = Math.min(8, this.maxAnisotropy);
+
+    this.skinRoughTex = new THREE.CanvasTexture(this.roughCanvas);
+    this.skinRoughTex.anisotropy = Math.min(8, this.maxAnisotropy);
+
+    this.lastSkinKey = key;
+    return { albedo: this.skinAlbedoTex, roughness: this.skinRoughTex };
+  }
+
+  /** Parecido de la figura, solo si su piel fotográfica ya está cargada. */
+  private photoSkinOf(params: CharacterParams): FaceLikeness | null {
+    return params.likeness && this.photoSkins.has(params.likeness.id) ? params.likeness : null;
+  }
+
+  private paintSkin(params: CharacterParams, targetCanvas: HTMLCanvasElement): void {
+    const assets = this.assets!;
     const isFemale = params.body.archetype === 'feminine';
     const youngPhoto = isFemale
       ? assets.images.skinYoungFemale
@@ -771,7 +933,10 @@ export class Mpfb2HumanBuilder {
     );
     paintZoneMask(ctx, this.maskScratch, assets.images.fingernails, nailTint, 0.22);
     paintZoneMask(ctx, this.maskScratch, assets.images.toenails, nailTint, 0.22);
+  }
 
+  private paintRoughness(params: CharacterParams): void {
+    const assets = this.assets!;
     // 6) Refined zone-aware roughness map:
     //    matte limbs/torso, satin face/T-zone, soft eyelids, moist lips, glossy keratin nails
     const rCtx = this.roughCanvas.getContext('2d')!;
@@ -806,19 +971,6 @@ export class Mpfb2HumanBuilder {
     const nailR = Math.round(clamp01(0.18) * 255);
     paintZoneMask(rCtx, this.maskScratch, assets.images.fingernails, `rgb(${nailR},${nailR},${nailR})`, 0.92);
     paintZoneMask(rCtx, this.maskScratch, assets.images.toenails, `rgb(${nailR},${nailR},${nailR})`, 0.92);
-
-    if (this.skinAlbedoTex) this.skinAlbedoTex.dispose();
-    if (this.skinRoughTex) this.skinRoughTex.dispose();
-
-    this.skinAlbedoTex = new THREE.CanvasTexture(targetCanvas);
-    this.skinAlbedoTex.colorSpace = THREE.SRGBColorSpace;
-    this.skinAlbedoTex.anisotropy = Math.min(8, this.maxAnisotropy);
-
-    this.skinRoughTex = new THREE.CanvasTexture(this.roughCanvas);
-    this.skinRoughTex.anisotropy = Math.min(8, this.maxAnisotropy);
-
-    this.lastSkinKey = key;
-    return { albedo: this.skinAlbedoTex, roughness: this.skinRoughTex };
   }
 
   private ensureEyeTexture(eyeColor: string): THREE.CanvasTexture {
@@ -987,6 +1139,10 @@ export class Mpfb2HumanBuilder {
     applySym('arms_incr', 'arms_decr', params.body.armLength, 0.7);
     applySym('legs_incr', 'legs_decr', params.body.legLength, 0.75);
 
+    // Parecido de las fotos: va antes que los deslizadores del rostro, que siguen retocando encima
+    const likenessShift = params.likeness ? this.getLikenessShift(params.likeness) : null;
+    if (likenessShift) for (let i = 0; i < srcPos.length; i++) srcPos[i] += likenessShift.body[i];
+
     // Face sculpting morphs
     applySym('head_width_incr', 'head_width_decr', params.face.width, 0.7);
     applySym('jaw_width_incr', 'jaw_width_decr', params.face.jawWidth, 0.85);
@@ -1025,6 +1181,8 @@ export class Mpfb2HumanBuilder {
       srcPos[i * 3 + 1] = (srcPos[i * 3 + 1] - minY) * heightScale;
       srcPos[i * 3 + 2] *= heightScale;
     }
+
+    this.rig = { positions: srcPos, scale: heightScale };
 
     // 3) Copy morphed source positions to UV-split body render vertices
     const renderCount = assets.bodySrcVertIndices.length;
@@ -1265,9 +1423,20 @@ export class Mpfb2HumanBuilder {
     this.rightEyeMesh = rEye;
 
     // Real MPFB2 eyelash geometry locked to head bone
-    this.lashGeometry ??= createEyelashGeometry(assets.lashBasePos, assets.lashIndices, assets.meta.leftEyeCenter);
-    const lashGeo = this.lashGeometry.clone();
+    const lashGeo = this.getLashGeometry().clone();
     const lashPos = lashGeo.attributes.position as THREE.BufferAttribute;
+    if (likenessShift) {
+      // El párpado cambia de forma además de moverse: se suma solo lo que no es del ojo entero
+      const drift = [assets.meta.leftEyeAnchors, assets.meta.rightEyeAnchors].map((anchors) =>
+        [0, 1, 2].map((a) => anchors.reduce((sum, v) => sum + likenessShift.body[v * 3 + a], 0) / anchors.length)
+      );
+      for (let i = 0; i < lashPos.count; i++) {
+        const eyeDrift = drift[lashPos.getX(i) > 0 ? 0 : 1];
+        for (let a = 0; a < 3; a++) {
+          lashPos.setComponent(i, a, lashPos.getComponent(i, a) + likenessShift.lashes[i * 3 + a] - eyeDrift[a]);
+        }
+      }
+    }
     for (let i = 0; i < lashPos.count; i++) {
       // Cada pestaña acompaña a su ojo aunque cambien el tamaño o la separación
       const left = lashPos.getX(i) > 0;
@@ -1293,7 +1462,9 @@ export class Mpfb2HumanBuilder {
 
     // Genuine CC0 MakeHuman eyebrows fitted via .mhclo anchors; fall back to tube brows while loading
     const loadedBrows = this.extrasCache.get('eyebrows');
-    if (loadedBrows && loadedBrows.diffuseImg) {
+    if (this.photoSkinOf(params)) {
+      // Las cejas ya vienen en la foto
+    } else if (loadedBrows && loadedBrows.diffuseImg) {
       const browHex = `#${new THREE.Color(params.hair.color).multiplyScalar(0.82).getHexString()}`;
       const browMap = this.getTintedHairTex('extra_eyebrows', loadedBrows.diffuseImg, browHex);
       const browMat = new THREE.MeshStandardMaterial({

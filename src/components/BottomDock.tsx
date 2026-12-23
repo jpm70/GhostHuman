@@ -43,6 +43,7 @@ interface BottomDockProps {
   onSavePreset: (name: string) => void;
   onLoadPreset: (preset: SavedPreset) => void;
   onDeletePreset: (id: string) => void;
+  onRemoveLikeness: () => void;
   onResetCharacter: () => void;
   onClearImportedModel: () => void;
   onChangeImportedMorph: (name: string, value: number) => void;
@@ -174,6 +175,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onSavePreset,
   onLoadPreset,
   onDeletePreset,
+  onRemoveLikeness,
   onResetCharacter,
   onClearImportedModel,
   onChangeImportedMorph,
@@ -491,6 +493,15 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         )}
                       </div>
                     </div>
+                    {params.likeness && (
+                      <button
+                        type="button"
+                        onClick={onRemoveLikeness}
+                        className="text-xs text-[#9ca3af] hover:text-current cursor-pointer"
+                      >
+                        Quitar la cara de la foto
+                      </button>
+                    )}
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-[1fr_240px] gap-4">
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-x-4 gap-y-2">
