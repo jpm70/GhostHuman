@@ -77,6 +77,15 @@ export interface ClothingParams {
   shoesColor: string;
 }
 
+/** Parecido sacado de las fotos: forma de la cara y piel fotográfica (guardada aparte por `id`). */
+export interface FaceLikeness {
+  id: string;
+  /** Coeficientes de la deformación, tres por punto de la cara. */
+  shape: number[];
+  /** Tono de piel medido en la foto; si se cambia el tono, la foto se tiñe en la misma proporción. */
+  skinTone: string;
+}
+
 export interface CharacterParams {
   name: string;
   body: BodyParams;
@@ -85,6 +94,7 @@ export interface CharacterParams {
   clothing: ClothingParams;
   pose: PoseId;
   smplxBetas: number[]; // 10 standard SMPL-X shape betas derived/synced
+  likeness?: FaceLikeness | null;
 }
 
 export interface StudioSettings {
@@ -113,6 +123,8 @@ export interface PhotoSlotData {
   hint: string;
   required: boolean;
   dataUrl: string | null;
+  /** Foto original, a toda resolución. */
+  file: File | null;
   fileName: string | null;
   width: number;
   height: number;
@@ -141,12 +153,12 @@ export interface SavedPreset {
 
 export const PHOTO_SLOT_TEMPLATES: Omit<
   PhotoSlotData,
-  'dataUrl' | 'fileName' | 'width' | 'height' | 'sizeKB'
+  'dataUrl' | 'file' | 'fileName' | 'width' | 'height' | 'sizeKB'
 >[] = [
   {
     id: 'face_front',
     label: 'Rostro frontal',
-    hint: 'Expresión neutra, luz uniforme, sin gafas',
+    hint: 'De cerca, seria, luz uniforme, sin gafas ni pelo en la cara',
     required: true,
   },
   {
@@ -158,13 +170,13 @@ export const PHOTO_SLOT_TEMPLATES: Omit<
   {
     id: 'body_front',
     label: 'Cuerpo frontal',
-    hint: 'Postura relajada o A-Pose, ropa ajustada',
+    hint: 'De la cabeza a los pies, brazos separados, ropa ajustada',
     required: true,
   },
   {
     id: 'body_side',
     label: 'Perfil lateral',
-    hint: 'Mirando a la izquierda de la foto, a la misma distancia',
+    hint: 'Solo para el servidor local: mirando a la izquierda de la foto',
     required: false,
   },
 ];

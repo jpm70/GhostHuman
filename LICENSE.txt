@@ -7,8 +7,9 @@ este programa o su código, en todo o en parte, sin autorización previa y por
 escrito del titular.
 
 Excepciones: los modelos y texturas de public/assets/mpfb2/ proceden de
-MakeHuman / MPFB2 y siguen bajo CC0 1.0 (dominio público). Las bibliotecas de
-terceros conservan sus propias licencias.
+MakeHuman / MPFB2 y siguen bajo CC0 1.0 (dominio público); los modelos de
+public/assets/mediapipe/ son de Google (MediaPipe) y siguen bajo Apache 2.0. Las
+bibliotecas de terceros conservan sus propias licencias.
 
 El programa se ofrece tal cual, sin garantías.
 
@@ -16,5 +17,6 @@ El programa se ofrece tal cual, sin garantías.
 All rights reserved. No permission is granted to copy, modify, distribute,
 sublicense or sell this program or its code, in whole or in part, without the
 owner's prior written consent. Exceptions: the models and textures in
-public/assets/mpfb2/ come from MakeHuman / MPFB2 and remain under CC0 1.0, and
-third-party libraries keep their own licenses. Provided as is, without warranty.
+public/assets/mpfb2/ come from MakeHuman / MPFB2 and remain under CC0 1.0, the
+models in public/assets/mediapipe/ are by Google (MediaPipe) and remain under
+Apache 2.0, and third-party libraries keep their own licenses. Provided as is, without warranty.

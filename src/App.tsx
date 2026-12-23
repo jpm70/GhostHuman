@@ -26,6 +26,8 @@ import {
   submitReconstructionJob,
 } from './lib/companionBundle';
 import { downloadBlob, slugifyName } from './lib/exporters';
+import { personalize, type PersonalizeProgress } from './photo/personalize';
+import { loadSkin, pruneSkins, saveSkin } from './photo/skinStore';
 import { ActiveModal, TopBar } from './components/TopBar';
 import { BottomDock } from './components/BottomDock';
 import { PhotosModal } from './components/PhotosModal';
@@ -46,6 +48,7 @@ function makeInitialPhotos(): PhotoSlotData[] {
   return PHOTO_SLOT_TEMPLATES.map((t) => ({
     ...t,
     dataUrl: null,
+    file: null,
     fileName: null,
     width: 0,
     height: 0,
@@ -59,9 +62,12 @@ export default function App() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const didMountParamsRef = useRef(false);
+  const photoBusyRef = useRef(false);
   const didMountSettingsRef = useRef(false);
 
   const [params, setParams] = useState<CharacterParams>(() => loadCurrentCharacter());
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
   const [settings, setSettings] = useState<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
   const [presets, setPresets] = useState<SavedPreset[]>(() => loadSavedPresets());
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
@@ -73,6 +79,8 @@ export default function App() {
   const [jobStatus, setJobStatus] = useState<CompanionJobStatus | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const [photoProgress, setPhotoProgress] = useState<PersonalizeProgress | null>(null);
+
   const [importedInfo, setImportedInfo] = useState<ImportedModelInfo | null>(null);
   const [mpfb2Status, setMpfb2Status] = useState<'loading' | 'ready' | 'fallback'>('loading');
   const [contextLost, setContextLost] = useState(false);
@@ -83,7 +91,7 @@ export default function App() {
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setToast({ text, tone });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3800);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), Math.max(3800, text.length * 60));
   }, []);
 
   // Mount Three.js studio engine once in isolated container
@@ -123,6 +131,24 @@ export default function App() {
     engineRef.current?.updateCharacter(params);
   }, [params]);
 
+  // La piel de las fotos se guarda aparte: se recupera al abrir la app o al cargar un preset
+  const likenessId = params.likeness?.id;
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!likenessId || mpfb2Status !== 'ready' || !engine || engine.figure.hasPhotoSkin(likenessId)) return;
+    let cancelled = false;
+    loadSkin(likenessId)
+      .then((skin) => {
+        if (!skin || cancelled || engineRef.current !== engine) return;
+        engine.figure.setPhotoSkin(likenessId, skin);
+        engine.updateCharacter(paramsRef.current);
+      })
+      .catch(() => showToast('No se pudo recuperar la piel de la foto; se usa la del estudio.', 'error'));
+    return () => {
+      cancelled = true;
+    };
+  }, [likenessId, mpfb2Status, showToast]);
+
   // Sync studio settings to Three.js (skip redundant initial call)
   useEffect(() => {
     if (!didMountSettingsRef.current) {
@@ -141,6 +167,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && activeModal !== 'none') {
+        if (photoBusyRef.current) return;
         setActiveModal('none');
         return;
       }
@@ -221,6 +248,49 @@ export default function App() {
       showToast(result.message || 'No se pudo conectar al servidor local.', 'error');
     }
   }, [companionUrl, showToast]);
+
+  const handlePersonalize = async () => {
+    const engine = engineRef.current;
+    if (!engine || photoBusyRef.current) return;
+    if (!engine.figureReady) {
+      showToast('Las fotos se aplican sobre la figura MPFB2, que aún no está cargada.', 'error');
+      return;
+    }
+    photoBusyRef.current = true;
+    setPhotoProgress({ stage: 'Preparando el reconocimiento', progress: 0 });
+    try {
+      const files = Object.fromEntries(photos.filter((p) => p.file).map((p) => [p.id, p.file!]));
+      const result = await personalize(engine, params, files, setPhotoProgress);
+      let saved = true;
+      if (result.skin && result.params.likeness) {
+        const { id } = result.params.likeness;
+        engine.figure.setPhotoSkin(id, result.skin);
+        try {
+          await saveSkin(id, result.skin);
+          await pruneSkins(new Set([id, ...presets.flatMap((p) => p.params.likeness?.id ?? [])]));
+        } catch {
+          saved = false;
+        }
+      }
+      engine.clearImportedModel();
+      setParams(result.params);
+      engine.setCameraPreset(result.skin ? 'face' : 'full');
+      setActiveModal('none');
+      const notes = saved ? result.notes : [...result.notes, 'La piel no se ha podido guardar: se perderá al cerrar.'];
+      showToast(notes.length ? notes.join(' ') : 'Tu figura ya tiene la cara y los colores de las fotos.');
+    } catch (err) {
+      engine.updateCharacter(params);
+      showToast(err instanceof Error ? err.message : 'No se pudieron aplicar las fotos.', 'error');
+    } finally {
+      photoBusyRef.current = false;
+      setPhotoProgress(null);
+    }
+  };
+
+  const handleRemoveLikeness = () => {
+    setParams((prev) => ({ ...prev, likeness: null }));
+    showToast('Cara de la foto quitada. El cuerpo y los colores se mantienen.');
+  };
 
   const handleStartReconstruction = useCallback(async () => {
     const activePhotos = photos.filter((p) => Boolean(p.dataUrl));
@@ -516,6 +586,7 @@ export default function App() {
           showToast(`Cargado: ${p.name}`);
         }}
         onDeletePreset={handleDeletePreset}
+        onRemoveLikeness={handleRemoveLikeness}
         onResetCharacter={() => {
           setParams(DEFAULT_CHARACTER);
           engineRef.current?.clearImportedModel();
@@ -562,6 +633,8 @@ export default function App() {
           health={health}
           jobStatus={jobStatus}
           isSubmitting={isSubmitting}
+          photoProgress={photoProgress}
+          onPersonalize={handlePersonalize}
           onUpdatePhoto={(id: PhotoSlotId, patch: Partial<PhotoSlotData>) => {
             const next = photos.map((slot) =>
               slot.id === id ? { ...slot, ...patch } : slot

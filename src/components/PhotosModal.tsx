@@ -6,6 +6,7 @@ import {
   Play,
   Server,
   Trash2,
+  UserRound,
   Upload,
   X,
 } from 'lucide-react';
@@ -21,6 +22,8 @@ import {
   resizeImageFileFor8Gb,
 } from '../lib/companionBundle';
 
+import type { PersonalizeProgress } from '../photo/personalize';
+
 interface PhotosModalProps {
   theme: StudioTheme;
   photos: PhotoSlotData[];
@@ -29,6 +32,8 @@ interface PhotosModalProps {
   health: CompanionHealth | null;
   jobStatus: CompanionJobStatus | null;
   isSubmitting: boolean;
+  photoProgress: PersonalizeProgress | null;
+  onPersonalize: () => void;
   onUpdatePhoto: (id: PhotoSlotId, patch: Partial<PhotoSlotData>) => void;
   onChangeSettings: (next: StudioSettings) => void;
   onOpenCompanion: () => void;
@@ -44,6 +49,8 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
   health,
   jobStatus,
   isSubmitting,
+  photoProgress,
+  onPersonalize,
   onUpdatePhoto,
   onChangeSettings,
   onOpenCompanion,
@@ -64,6 +71,8 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
     : 'bg-white/[0.03] border-white/10';
 
   const uploadedCount = photos.filter((p) => Boolean(p.dataUrl)).length;
+  const usableCount = photos.filter((p) => p.file && p.id !== 'body_side').length;
+  const busy = photoProgress !== null;
   const hasReferencePhoto = photos.some(
     (p) => (p.id === 'body_front' || p.id === 'face_front') && p.dataUrl
   );
@@ -78,6 +87,7 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
       const resized = await resizeImageFileFor8Gb(file, maxDim);
       onUpdatePhoto(slotId, {
         dataUrl: resized.dataUrl,
+        file,
         fileName: file.name,
         width: resized.width,
         height: resized.height,
@@ -93,29 +103,30 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/65"
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
     >
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Captura de fotografías multi-ángulo"
+        aria-label="Tu figura a partir de fotos"
         className={`w-full max-w-4xl max-h-[90vh] overflow-y-auto studio-scroll rounded-xl border p-6 space-y-5 ${surface}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className={`flex items-start justify-between gap-4 pb-4 border-b ${divider}`}>
           <div>
             <h2 className="font-display text-lg font-semibold">
-              Fotos multi-ángulo para SMPL-X + MICA
+              Tu figura a partir de fotos
             </h2>
             <p className="text-xs text-[#9ca3af] mt-1">
-              Tus imágenes permanecen en local: se redimensionan en el navegador para proteger los 8 GB de VRAM y se envían solo a tu servidor compañero ({companionUrl}). No hace falta foto de espaldas: su color se deduce de la frontal.
+              Basta con el rostro frontal o con una de cuerpo entero; con el de tres cuartos mejora el perfil, y con el de cuerpo se ajustan proporciones y colores de la ropa. Las fotos se procesan en este navegador y no salen del equipo. Después puedes seguir cambiando rostro, pelo y ropa.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
+            disabled={busy}
             aria-label="Cerrar ventana"
-            className="p-1.5 rounded-lg text-[#9ca3af] hover:text-current hover:bg-white/10 cursor-pointer"
+            className="disabled:opacity-40 p-1.5 rounded-lg text-[#9ca3af] hover:text-current hover:bg-white/10 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -124,7 +135,7 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
         {/* Optimization & Reference controls */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2">
-            <span className="text-[#9ca3af]">Límite VRAM 8 GB</span>
+            <span className="text-[#9ca3af]">Tamaño para el servidor local</span>
             <div className={`flex items-center gap-0.5 p-0.5 rounded-lg ${isLight ? 'bg-black/6' : 'bg-white/6'}`}>
               {([1024, 1536] as const).map((dim) => (
                 <button
@@ -208,6 +219,7 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
                       onClick={() =>
                         onUpdatePhoto(slot.id, {
                           dataUrl: null,
+                          file: null,
                           fileName: null,
                           width: 0,
                           height: 0,
@@ -279,6 +291,21 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
           ))}
         </div>
 
+        {photoProgress && (
+          <div className={`p-3.5 rounded-xl border ${divider} space-y-2`} role="status">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-medium">{photoProgress.stage}</span>
+              <span className="font-mono tabular-nums text-[#9ca3af]">{Math.round(photoProgress.progress)}%</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full transition-all duration-300 bg-[#3b82f6]"
+                style={{ width: `${Math.max(4, photoProgress.progress)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Job progress if running or completed */}
         {jobStatus && (
           <div className={`p-3.5 rounded-xl border ${divider} space-y-2`}>
@@ -324,20 +351,30 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className={`px-4 py-2 text-xs font-medium rounded-lg border ${divider} hover:bg-white/10 cursor-pointer`}
+              disabled={busy}
+              className={`disabled:opacity-45 px-4 py-2 text-xs font-medium rounded-lg border ${divider} hover:bg-white/10 cursor-pointer`}
             >
               Cerrar
             </button>
             <button
               type="button"
-              disabled={uploadedCount === 0 || isSubmitting}
+              disabled={uploadedCount === 0 || isSubmitting || busy}
               onClick={onStartReconstruction}
-              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
+              className={`flex items-center gap-1.5 px-4 py-2 text-xs font-medium border ${divider} hover:bg-white/10 disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer`}
             >
               <Play className="w-3.5 h-3.5" />
               <span>
-                {isSubmitting ? 'Procesando en GPU local...' : 'Reconstruir en local'}
+                {isSubmitting ? 'Procesando en GPU local...' : 'Usar el servidor local'}
               </span>
+            </button>
+            <button
+              type="button"
+              disabled={usableCount === 0 || busy}
+              onClick={onPersonalize}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
+            >
+              <UserRound className="w-3.5 h-3.5" />
+              <span>{busy ? 'Aplicando...' : 'Aplicar a mi figura'}</span>
             </button>
           </div>
         </div>

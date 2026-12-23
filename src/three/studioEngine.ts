@@ -415,6 +415,52 @@ export class StudioEngine {
     this.characterGroup = null;
   }
 
+  /** ¿Está lista la figura MPFB2, sobre la que se aplican las fotos? */
+  public get figureReady(): boolean {
+    return this.mpfb2Builder.ready && this.currentSettings.meshEngine === 'mpfb2';
+  }
+
+  public get figure(): Mpfb2HumanBuilder {
+    return this.mpfb2Builder;
+  }
+
+  /** Dibuja aparte una figura con otros parámetros y otra cámara, con la luz neutra y sin tocar la que se ve. */
+  public shootFigure(
+    params: CharacterParams,
+    width: number,
+    height: number,
+    makeCamera: () => THREE.Camera
+  ): HTMLCanvasElement {
+    const shown = this.characterGroup;
+    const figure = this.mpfb2Builder.build(params, 'pbr');
+    const camera = makeCamera();
+    const extras = [this.floorGrid, this.floorMesh, this.contactShadow, shown, this.importedGroup].filter(
+      (object): object is NonNullable<typeof object> => object !== null
+    );
+    const wasVisible = extras.map((object) => object.visible);
+    extras.forEach((object) => (object.visible = false));
+    this.scene.add(figure);
+    this.applyLighting('neutral');
+    const ratio = this.renderer.getPixelRatio();
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(width, height, false);
+    this.renderer.render(this.scene, camera);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d', { willReadFrequently: true })!.drawImage(this.renderer.domElement, 0, 0);
+
+    this.scene.remove(figure);
+    extras.forEach((object, i) => (object.visible = wasVisible[i]));
+    this.applyLighting(this.currentSettings.lighting);
+    this.renderer.setPixelRatio(ratio);
+    this.renderer.setSize(this.container.clientWidth || 1, this.container.clientHeight || 1);
+    // El visor se redibuja en el mismo instante: no llega a parpadear
+    this.renderFrame();
+    this.mpfb2Builder.disposeGroup(figure);
+    return canvas;
+  }
+
   private disposeRetiredCharacters(): void {
     for (const { group, builder } of this.retiredCharacters) builder.disposeGroup(group);
     this.retiredCharacters.length = 0;
