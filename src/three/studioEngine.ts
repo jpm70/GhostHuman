@@ -97,6 +97,64 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+/**
+ * OBJ no admite esqueletos ni morphs: copia el modelo como mallas estáticas con la
+ * pose y los morphs actuales ya aplicados a cada vértice y normal.
+ */
+function bakePosedMeshes(subject: THREE.Object3D): THREE.Group {
+  subject.updateMatrixWorld(true);
+  const out = new THREE.Group();
+  const pos = new THREE.Vector3();
+  const nrm = new THREE.Vector3();
+  const origin = new THREE.Vector3();
+
+  subject.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    const isLineOrPoints = (child as THREE.Line).isLine || (child as THREE.Points).isPoints;
+    if (!mesh.isMesh && !isLineOrPoints) return;
+
+    let copy: THREE.Object3D;
+    if (mesh.isMesh) {
+      const src = mesh.geometry;
+      const geo = new THREE.BufferGeometry();
+      const count = src.attributes.position.count;
+      const skinned = (mesh as THREE.SkinnedMesh).isSkinnedMesh ? (mesh as THREE.SkinnedMesh) : null;
+      const positions = new Float32Array(count * 3);
+      const normals = src.attributes.normal ? new Float32Array(count * 3) : null;
+
+      for (let i = 0; i < count; i++) {
+        mesh.getVertexPosition(i, pos).toArray(positions, i * 3);
+        if (normals) {
+          nrm.fromBufferAttribute(src.attributes.normal, i);
+          if (skinned) {
+            // La mezcla de huesos es afín: T(n) - T(0) deja solo su parte lineal
+            skinned.applyBoneTransform(i, nrm);
+            skinned.applyBoneTransform(i, origin.set(0, 0, 0));
+            nrm.sub(origin).normalize();
+          }
+          nrm.toArray(normals, i * 3);
+        }
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      if (normals) geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      if (src.attributes.uv) geo.setAttribute('uv', src.attributes.uv);
+      if (src.attributes.color) geo.setAttribute('color', src.attributes.color);
+      if (src.index) geo.setIndex(src.index);
+      src.groups.forEach((g) => geo.addGroup(g.start, g.count, g.materialIndex));
+      copy = new THREE.Mesh(geo, mesh.material);
+    } else {
+      copy = child.clone(false);
+    }
+    copy.name = child.name;
+    copy.matrixAutoUpdate = false;
+    copy.matrix.copy(child.matrixWorld);
+    out.add(copy);
+  });
+
+  out.updateMatrixWorld(true);
+  return out;
+}
+
 export interface StudioEngineCallbacks {
   onContextLost?: () => void;
   onContextRestored?: () => void;
@@ -791,6 +849,7 @@ export class StudioEngine {
         if ((child as THREE.Mesh).isMesh) {
           const mesh = child as THREE.Mesh;
           mesh.geometry.dispose();
+          if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) (mesh as THREE.SkinnedMesh).skeleton.dispose();
           const mat = this.importedOriginalMats.get(mesh) || mesh.material;
           const mats = Array.isArray(mat) ? mat : [mat];
           mats.forEach((m) => {
@@ -872,7 +931,7 @@ export class StudioEngine {
     const subject = this.getActiveSubject();
     if (!subject) throw new Error('No hay modelo 3D cargado.');
     const exporter = new OBJExporter();
-    const objText = exporter.parse(subject);
+    const objText = exporter.parse(bakePosedMeshes(subject));
     return new Blob([objText], { type: 'text/plain;charset=utf-8' });
   }
 

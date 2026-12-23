@@ -23,12 +23,13 @@ export interface CompanionJobStatus {
 }
 
 export const COMPANION_MICA_RUNNER_PY = `"""
-mica_runner.py — Envoltorio fp16 para Zielon/MICA (FLAME2020)
+mica_runner.py — Envoltorio para Zielon/MICA (FLAME2020)
 Pensado para ejecutarse de forma aislada y liberar la GPU inmediatamente,
 respetando el presupuesto de 8 GB VRAM de la RTX 5070 portátil.
 """
 
 import gc
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -52,7 +53,7 @@ def infer_mica_face(
     device: str = "cuda",
 ) -> Dict[str, object]:
     """
-    Ejecuta MICA en fp16 si ./external/MICA y ./models/mica/mica.tar están presentes.
+    Ejecuta MICA si ./external/MICA y ./models/mica/mica.tar están presentes.
     Devuelve un diccionario con metadata honesta sobre si se aplicó la inferencia facial.
     """
     result: Dict[str, object] = {
@@ -61,6 +62,12 @@ def infer_mica_face(
         "identity_code_path": None,
         "note": "",
     }
+
+    # demo.py se lanza con cwd dentro del repositorio de MICA: todas las rutas deben ser absolutas
+    face_image = face_image.resolve()
+    models_dir = models_dir.resolve()
+    output_dir = output_dir.resolve()
+    mica_repo_dir = mica_repo_dir.resolve()
 
     mica_weights = models_dir / "mica" / "mica.tar"
     flame_model = models_dir / "FLAME2020" / "generic_model.pkl"
@@ -88,6 +95,12 @@ def infer_mica_face(
         return result
 
     try:
+        # MICA lee FLAME2020 de su propia carpeta data/, no de ./models
+        mica_flame = mica_repo_dir / "data" / "FLAME2020" / "generic_model.pkl"
+        if not mica_flame.exists():
+            mica_flame.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(flame_model, mica_flame)
+
         # Ejecuta demo.py en un subproceso para garantizar liberación total de VRAM al terminar
         env_cmd = [
             sys.executable,
@@ -124,7 +137,7 @@ def infer_mica_face(
         if id_hits:
             result["identity_code_path"] = str(id_hits[0])
         result["note"] = (
-            "Inferencia MICA (FLAME2020) completada."
+            "Inferencia MICA (FLAME2020) completada; el rostro queda en mesh.ply, sin fusionar con SMPL-X."
             if result["applied"]
             else "MICA terminó sin producir mesh.ply (verifica ruta de ArcFace/InsightFace)."
         )
@@ -148,7 +161,7 @@ def transfer_flame_shape_note(identity_npy: Optional[Path]) -> str:
 
 export const COMPANION_TEXTURE_BAKER_PY = `"""
 texture_baker.py — Proyección ortográfica multivista a color de vértices
-Proyecta fotos frontal (+Z), lateral (±X) y espalda (-Z) sobre la malla SMPL-X
+Proyecta fotos frontal (+Z), lateral (±X, reflejada) y espalda (-Z) sobre la malla SMPL-X
 usando la orientación de cada normal, con relleno suave de tono de piel para zonas ocluidas.
 Solo requiere NumPy, Pillow y Trimesh (sin dependencia obligatoria de OpenCV).
 """
@@ -179,11 +192,12 @@ def _sample_orthographic(
     return img[py, px], valid
 
 
-def _find_view(image_paths: List[Path], keywords: Tuple[str, ...]) -> Optional[Path]:
-    for p in image_paths:
-        lower = p.stem.lower()
-        if any(k in lower for k in keywords):
-            return p
+def find_view(image_paths: List[Path], keywords: Tuple[str, ...]) -> Optional[Path]:
+    """Busca por orden de prioridad de keywords; devuelve None si no hay esa vista."""
+    for k in keywords:
+        for p in image_paths:
+            if k in p.stem.lower():
+                return p
     return None
 
 
@@ -197,20 +211,18 @@ def bake_multiview_vertex_colors(
     ponderando cada vista disponible según el coseno de la normal.
     """
     views: Dict[str, Path] = {}
-    front = _find_view(image_paths, ("body_front", "front", "frontal"))
-    back = _find_view(image_paths, ("body_back", "back", "espalda"))
-    left = _find_view(image_paths, ("body_left", "left", "izq"))
-    right = _find_view(image_paths, ("body_right", "right", "der"))
-    face = _find_view(image_paths, ("face_front", "face", "rostro"))
+    # Prefijo body_/face_ obligatorio: "front" a secas confundiría face_front con body_front
+    front = find_view(image_paths, ("body_front",))
+    back = find_view(image_paths, ("body_back",))
+    side = find_view(image_paths, ("body_side",))
+    face = find_view(image_paths, ("face_front", "face_three_quarter"))
 
     if front:
         views["front"] = front
     if back:
         views["back"] = back
-    if left:
-        views["left"] = left
-    if right:
-        views["right"] = right
+    if side:
+        views["side"] = side
 
     if not views and not face:
         return {"baked": False, "views": [], "note": "Sin fotos utilizables para proyectar color."}
@@ -232,8 +244,8 @@ def bake_multiview_vertex_colors(
     view_defs = {
         "front": (nx, ny, np.maximum(normals[:, 2], 0.0)),
         "back": (1.0 - nx, ny, np.maximum(-normals[:, 2], 0.0)),
-        "right": (1.0 - nz, ny, np.maximum(normals[:, 0], 0.0)),
-        "left": (nz, ny, np.maximum(-normals[:, 0], 0.0)),
+        # Un único perfil (mirando a la izquierda de la foto) reflejado en ambos costados
+        "side": (1.0 - nz, ny, np.abs(normals[:, 0])),
     }
 
     used_views: List[str] = []
@@ -309,7 +321,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from mica_runner import infer_mica_face
-from texture_baker import bake_multiview_vertex_colors
+from texture_baker import bake_multiview_vertex_colors, find_view
 
 WORK_DIR = Path("./workspace_jobs")
 MODELS_DIR = Path("./models")
@@ -489,13 +501,6 @@ def health():
     }
 
 
-def _pick_image(image_paths: List[Path], names: Tuple[str, ...]) -> Optional[Path]:
-    for p in image_paths:
-        if any(k in p.stem.lower() for k in names):
-            return p
-    return image_paths[0] if image_paths else None
-
-
 def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Path], archetype: str):
     """
     Ejecuta las etapas de forma estrictamente secuencial liberando CUDA entre fases
@@ -507,13 +512,13 @@ def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Pa
 
         # Fase 1: Landmarks corporales 2D (MediaPipe CPU opcional)
         JOBS[job_id].update({"stage": "Fase 1/4: Extracción de proporciones 2D (CPU)", "progress": 18})
-        front_body = _pick_image(image_paths, ("body_front", "front"))
-        face_img = _pick_image(image_paths, ("face_front", "face"))
+        front_body = find_view(image_paths, ("body_front",))
+        face_img = find_view(image_paths, ("face_front", "face_three_quarter"))
         ratios, landmark_note = extract_body_ratios_mediapipe(front_body)
         clear_vram()
 
-        # Fase 2: MICA (FLAME2020 metric face reconstruction) en subproceso fp16
-        JOBS[job_id].update({"stage": "Fase 2/4: Inferencia facial MICA (FLAME fp16)", "progress": 42})
+        # Fase 2: MICA (FLAME2020 metric face reconstruction) en subproceso
+        JOBS[job_id].update({"stage": "Fase 2/4: Inferencia facial MICA (FLAME)", "progress": 42})
         mica_result = (
             infer_mica_face(face_img, MODELS_DIR, job_dir / "mica_out", device=device)
             if face_img is not None
@@ -583,7 +588,7 @@ def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Pa
         if betas_fitted:
             summary_parts.append("betas ajustadas")
         if mica_result.get("applied"):
-            summary_parts.append("rostro MICA")
+            summary_parts.append("rostro MICA en archivo aparte (mica_out)")
         if bake_info.get("baked"):
             summary_parts.append("color multivista")
 
@@ -739,7 +744,9 @@ Por restricciones de licencia no se distribuyen junto a la app. Regístrate grat
    - \`./models/FLAME2020/generic_model.pkl\`
 3. **MICA**: [github.com/Zielon/MICA](https://github.com/Zielon/MICA)
    - Clona el repositorio en \`./external/MICA\`
+   - Instala sus dependencias en el mismo entorno siguiendo su README
    - Coloca \`./models/mica/mica.tar\`
+   - El rostro de MICA se guarda aparte (\`workspace_jobs/<id>/mica_out\`): todavía no se fusiona con la malla SMPL-X
    - (Opcional) transferencia FLAME → SMPL-X: \`FastFLAME2SMPLX\` o \`flame2smplx\`
 
 ## 5. Alternativa legal inmediata con morph targets: MakeHuman / MPFB2 (CC0)
@@ -753,7 +760,7 @@ El servidor quedará escuchando en \`http://127.0.0.1:8765\`. Vuelve a **GhostHu
 
 ## 7. Consejos para 8 GB de VRAM
 - Sube imágenes reescaladas a **1024 px** o **1536 px** (la app web lo hace automáticamente).
-- El servidor ejecuta **MediaPipe (CPU) → MICA (subproceso fp16) → SMPL-X (PyTorch betas) → Texture Baker (CPU)** liberando CUDA tras cada fase.
+- El servidor ejecuta **MediaPipe (CPU) → MICA (subproceso) → SMPL-X (PyTorch betas) → Texture Baker (CPU)** liberando CUDA tras cada fase.
 - Mantén cerradas otras apps pesadas de GPU (Blender, juegos, navegadores con muchas pestañas 3D) durante la reconstrucción.
 `;
 

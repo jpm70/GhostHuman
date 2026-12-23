@@ -182,8 +182,8 @@ export const CompanionModal: React.FC<CompanionModalProps> = ({
                 </tr>
                 <tr className={`border-b ${divider}`}>
                   <td className="px-3.5 py-2">2. Reconstrucción facial</td>
-                  <td className="px-3.5 py-2 text-[#9ca3af]">MICA sobre FLAME2020 (subproceso)</td>
-                  <td className="px-3.5 py-2 font-mono">fp16</td>
+                  <td className="px-3.5 py-2 text-[#9ca3af]">MICA sobre FLAME2020 (malla aparte)</td>
+                  <td className="px-3.5 py-2 font-mono">fp32</td>
                   <td className="px-3.5 py-2 text-right font-mono tabular-nums">~2.6 GB</td>
                 </tr>
                 <tr className={`border-b ${divider}`}>

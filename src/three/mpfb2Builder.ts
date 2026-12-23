@@ -13,6 +13,8 @@ import {
 
 type Span = [number, number];
 
+const ASSETS_BASE = `${import.meta.env.BASE_URL}assets/mpfb2`;
+
 interface Mpfb2BoneMeta {
   name: string;
   parent: number;
@@ -499,7 +501,7 @@ export class Mpfb2HumanBuilder {
     if (this.loadingPromise) return this.loadingPromise;
 
     this.loadingPromise = (async () => {
-      const base = '/assets/mpfb2';
+      const base = ASSETS_BASE;
       const [
         metaRes,
         binRes,
@@ -839,7 +841,7 @@ export class Mpfb2HumanBuilder {
     loading.add(id);
     try {
       const item = metaDict[id];
-      const basePath = kind === 'hair' ? '/assets/mpfb2/hair' : '/assets/mpfb2/extras';
+      const basePath = `${ASSETS_BASE}/${kind === 'hair' ? 'hair' : 'extras'}`;
       const [binRes, diffImg, normImg] = await Promise.all([
         fetch(`${basePath}/${item.bin}?v=2`).then((r) => {
           if (!r.ok) throw new Error(`${kind} bin missing: ${item.bin}`);
@@ -2073,6 +2075,8 @@ export class Mpfb2HumanBuilder {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.geometry.dispose();
+        // Libera la textura de huesos que Three.js crea por cada esqueleto
+        if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) (mesh as THREE.SkinnedMesh).skeleton.dispose();
         const mats = [mesh.userData.origMat, mesh.userData.clayMat, mesh.userData.normMat];
         for (const m of mats) {
           if (!m) continue;

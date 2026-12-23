@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Rutas relativas: la compilación funciona en la raíz y en un subdirectorio (GitHub Pages).
+    base: './',
     plugins: [
       react(),
       tailwindcss(),

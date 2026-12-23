@@ -48,7 +48,7 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
 
 ### Exportación (`Exportar`)
 - **`.glb` binario**: reemplaza temporalmente el shader SSS personalizado de la piel por un `MeshStandardMaterial` estándar con los mapas 2K (`map`, `normalMap`, `roughnessMap`) para compatibilidad fiel con Blender y otros visores glTF.
-- **`.obj`**: malla de geometría.
+- **`.obj`**: malla de geometría con la pose actual aplicada (el formato no admite esqueleto).
 - **`.png`**: captura limpia del render actual.
 - **`.json`**: parámetros completos del personaje y betas SMPL-X derivadas.
 
@@ -111,7 +111,7 @@ GhostHuman funciona **de forma completamente independiente en el navegador** sin
 Si quieres reconstruir una malla 3D desde fotografías en tu propia GPU:
 
 1. Abre la pestaña **Servidor local** en la barra superior.
-2. Descarga el paquete ZIP generado en cliente (incluye servidor FastAPI, envoltorio `mica_runner.py` en `fp16` y `texture_baker.py` con proyección multivista).
+2. Descarga el paquete ZIP generado en cliente (incluye servidor FastAPI, envoltorio `mica_runner.py` y `texture_baker.py` con proyección multivista).
 3. Configura en tu máquina local los pesos externos de **SMPL-X**, **MICA** (`./models/mica/mica.tar` + `./external/MICA`) y **FLAME2020** (`./models/FLAME2020/generic_model.pkl`).
 4. Ejecuta el servidor (por defecto en `http://127.0.0.1:8765`), pulsa **Probar conexión** y lanza trabajos desde la pestaña **Fotos**.
 
@@ -121,7 +121,7 @@ Pensado para equipos locales con GPU NVIDIA (por ejemplo, portátil con **8 GB V
 
 ## Requisitos e instalación local
 
-- **Node.js** 18+ (recomendado 20+ o 22+)
+- **Node.js** 20.19+ o 22.12+ (requisito de Vite 8)
 - **npm** (o bun)
 
 ```bash
