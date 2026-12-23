@@ -111,7 +111,7 @@ function bakePosedMeshes(subject: THREE.Object3D): THREE.Group {
   subject.traverse((child) => {
     const mesh = child as THREE.Mesh;
     const isLineOrPoints = (child as THREE.Line).isLine || (child as THREE.Points).isPoints;
-    if (!mesh.isMesh && !isLineOrPoints) return;
+    if ((!mesh.isMesh && !isLineOrPoints) || child.userData.exportRole === 'skip') return;
 
     let copy: THREE.Object3D;
     if (mesh.isMesh) {
@@ -221,7 +221,7 @@ export class StudioEngine {
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
@@ -238,6 +238,8 @@ export class StudioEngine {
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    // El entorno ya ilumina por todos lados: a plena intensidad quemaba la piel y la ropa clara
+    this.scene.environmentIntensity = 0.55;
     pmrem.dispose();
 
     const aspect = (container.clientWidth || 1) / (container.clientHeight || 1);
@@ -519,7 +521,7 @@ export class StudioEngine {
         this.fillLight.intensity = 0.42;
         this.rimLight.color.set('#f6d7b0');
         this.rimLight.intensity = 1.95;
-        this.hemiLight.intensity = 0.48;
+        this.hemiLight.intensity = 0.22;
         this.renderer.toneMappingExposure = 1.1;
         break;
       case 'technical':
@@ -527,10 +529,10 @@ export class StudioEngine {
         this.keyLight.intensity = 1.85;
         this.keyLight.position.set(2.0, 4.0, 3.5);
         this.fillLight.color.set('#dce6f5');
-        this.fillLight.intensity = 1.15;
+        this.fillLight.intensity = 0.8;
         this.rimLight.color.set('#c4daf7');
         this.rimLight.intensity = 1.1;
-        this.hemiLight.intensity = 0.92;
+        this.hemiLight.intensity = 0.5;
         this.renderer.toneMappingExposure = 1.05;
         break;
       case 'silhouette':
@@ -541,7 +543,7 @@ export class StudioEngine {
         this.fillLight.intensity = 0.25;
         this.rimLight.color.set('#eef4ff');
         this.rimLight.intensity = 3.2;
-        this.hemiLight.intensity = 0.28;
+        this.hemiLight.intensity = 0.12;
         this.renderer.toneMappingExposure = 1.15;
         break;
       default:
@@ -549,10 +551,10 @@ export class StudioEngine {
         this.keyLight.intensity = 2.15;
         this.keyLight.position.set(2.8, 3.6, 3.2);
         this.fillLight.color.set('#c2d4eb');
-        this.fillLight.intensity = 0.72;
+        this.fillLight.intensity = 0.5;
         this.rimLight.color.set('#dce8f8');
         this.rimLight.intensity = 1.35;
-        this.hemiLight.intensity = 0.68;
+        this.hemiLight.intensity = 0.3;
         this.renderer.toneMappingExposure = 1.08;
         break;
     }
@@ -921,8 +923,20 @@ export class StudioEngine {
         });
         swaps.push({ mesh, prev: mesh.material, temp: clean });
         mesh.material = clean;
+      } else if (!Array.isArray(orig) && mesh.userData.exportRole === 'fuzz') {
+        // Fuera de la app el rapado es una sola capa con el borde difuminado
+        const clean = new THREE.MeshStandardMaterial({
+          name: 'GhostHuman_Hair_Buzz',
+          color: (orig as THREE.MeshStandardMaterial).color.clone(),
+          roughness: 0.8,
+          transparent: true,
+          vertexColors: true,
+        });
+        swaps.push({ mesh, prev: mesh.material, temp: clean });
+        mesh.material = clean;
       }
     });
+    const restoreLayers = this.hideDisplayOnlyLayers(subject);
 
     try {
       const exporter = new GLTFExporter();
@@ -936,11 +950,23 @@ export class StudioEngine {
       });
       return new Blob([arrayBuffer], { type: 'model/gltf-binary' });
     } finally {
+      restoreLayers();
       for (const s of swaps) {
         s.mesh.material = s.prev;
         s.temp.dispose();
       }
     }
+  }
+
+  /** Oculta las capas que solo sirven para dibujar en pantalla; devuelve cómo dejarlo todo igual. */
+  private hideDisplayOnlyLayers(subject: THREE.Object3D): () => void {
+    const hidden: THREE.Object3D[] = [];
+    subject.traverse((child) => {
+      if (child.userData.exportRole !== 'skip' || !child.visible) return;
+      child.visible = false;
+      hidden.push(child);
+    });
+    return () => hidden.forEach((child) => (child.visible = true));
   }
 
   public exportObj(): Blob {
