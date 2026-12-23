@@ -160,9 +160,10 @@ def transfer_flame_shape_note(identity_npy: Optional[Path]) -> str:
 `;
 
 export const COMPANION_TEXTURE_BAKER_PY = `"""
-texture_baker.py — Proyección ortográfica multivista a color de vértices
-Proyecta fotos frontal (+Z), lateral (±X, reflejada) y espalda (-Z) sobre la malla SMPL-X
-usando la orientación de cada normal, con relleno suave de tono de piel para zonas ocluidas.
+texture_baker.py — Proyección multivista de fotos a color de vértices
+Proyecta fotos frontal (+Z) y lateral (±X, reflejada) sobre la malla SMPL-X y deduce la espalda (-Z)
+usando la orientación de cada normal. Cada parte del cuerpo se encaja con las articulaciones
+detectadas en la foto, así que la postura es libre y el fondo no se copia.
 Solo requiere NumPy, Pillow y Trimesh (sin dependencia obligatoria de OpenCV).
 """
 
@@ -171,25 +172,111 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 
 
 def _load_rgb_array(path: Path) -> np.ndarray:
-    img = Image.open(path).convert("RGB")
+    # Las fotos verticales del móvil guardan el giro en EXIF
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
     return np.asarray(img, dtype=np.float32) / 255.0
 
 
-def _sample_orthographic(
-    img: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Muestrea coordenadas normalizadas u,v en [0,1] sobre la imagen RGB."""
+# Huesos usados para encajar la foto: (inicio, fin, tramo que cubre en múltiplos de su longitud)
+_LIMBS = (
+    ("shoulder_{}", "elbow_{}", 0.0, 1.0),
+    ("elbow_{}", "wrist_{}", 0.0, 2.0),
+    ("hip_{}", "knee_{}", 0.0, 1.0),
+    ("knee_{}", "ankle_{}", 0.0, 1.3),
+)
+_PAIRS = ("shoulder", "hip", "knee", "ankle", "ear")
+
+
+def _with_midpoints(points: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    out = {k: np.asarray(v, dtype=np.float32) for k, v in points.items()}
+    for name in _PAIRS:
+        out[name] = 0.5 * (out[name + "_l"] + out[name + "_r"])
+    return out
+
+
+def _fit_vertices_to_photo(
+    verts: np.ndarray,
+    joints: Dict[str, np.ndarray],
+    photo: Dict[str, np.ndarray],
+    view: str,
+) -> np.ndarray:
+    """
+    Lleva cada vértice de la malla (en T) a su píxel en la foto, sea cual sea la postura:
+    cada hueso define un giro y una escala, y cada vértice mezcla los de sus huesos cercanos.
+    """
+    mesh_j = _with_midpoints(joints)
+    # En la foto la Y crece hacia abajo; aquí se trabaja con la Y hacia arriba
+    photo_j = {k: v * np.array([1.0, -1.0], dtype=np.float32) for k, v in _with_midpoints(photo).items()}
+    if view == "side":
+        facing = 1.0 if photo_j["nose"][0] >= photo_j["ear"][0] else -1.0
+        flat = lambda p: np.stack([p[..., 2] * facing, p[..., 1]], axis=-1)
+    else:
+        flat = lambda p: p[..., :2]
+    pts = flat(verts)
+    mesh_j = {k: flat(v) for k, v in mesh_j.items()}
+
+    def length(j, a, b):
+        return max(float(np.linalg.norm(j[a] - j[b])), 1e-4)
+
+    scale = length(photo_j, "hip", "shoulder") / length(mesh_j, "hip", "shoulder")
+
+    def width(name):
+        """Semiancho en la malla y escala lateral; de perfil no hay anchura que medir."""
+        if view == "side":
+            return 0.09, scale
+        ratio = length(photo_j, name + "_l", name + "_r") / length(mesh_j, name + "_l", name + "_r")
+        half = 0.5 * length(mesh_j, name + "_l", name + "_r")
+        return half, float(np.clip(ratio, 0.75 * scale, 1.3 * scale))
+
+    hip_w, shoulder_w, ear_w = width("hip"), width("shoulder"), width("ear")
+    bones = [
+        ("hip", "shoulder", 0.0, 1.0, hip_w, shoulder_w),
+        ("shoulder", "ear", 0.35, 2.2, (0.0, ear_w[1]), ear_w),
+    ]
+    thin = (0.0, scale)
+    if view == "side":
+        bones += [("hip", "knee", 0.0, 1.0, thin, thin), ("knee", "ankle", 0.0, 1.3, thin, thin)]
+    else:
+        bones += [
+            (a.format(s), b.format(s), lo, hi, thin, thin) for s in ("l", "r") for a, b, lo, hi in _LIMBS
+        ]
+
+    total = np.zeros((len(pts), 1), dtype=np.float32)
+    mapped = np.zeros((len(pts), 2), dtype=np.float32)
+    for a, b, lo, hi, (half_a, scale_a), (half_b, scale_b) in bones:
+        size = length(mesh_j, a, b)
+        axis = (mesh_j[b] - mesh_j[a]) / size
+        photo_axis = photo_j[b] - photo_j[a]
+        photo_dir = photo_axis / max(float(np.linalg.norm(photo_axis)), 1e-4)
+        rel = pts - mesh_j[a]
+        t = rel @ axis / size
+        side = rel @ np.array([-axis[1], axis[0]])
+        mix = np.clip(t, 0.0, 1.0)
+        k = scale_a + (scale_b - scale_a) * mix
+        half = half_a + (half_b - half_a) * mix
+        outside = np.hypot((t - np.clip(t, lo, hi)) * size, np.maximum(np.abs(side) - half, 0.0))
+        w = (1.0 / (outside + 0.015) ** 4)[:, None]
+        normal = np.array([-photo_dir[1], photo_dir[0]])
+        mapped += w * (photo_j[a] + t[:, None] * photo_axis + (side * k)[:, None] * normal)
+        total += w
+    return mapped / total * np.array([1.0, -1.0], dtype=np.float32)
+
+
+def _sample_person(img: np.ndarray, mask: np.ndarray, pixels: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Lee el color en cada píxel; solo es válido dentro de la silueta de la persona."""
     h, w, _ = img.shape
-    px = np.clip((u * (w - 1)).round().astype(np.int32), 0, w - 1)
-    py = np.clip(((1.0 - v) * (h - 1)).round().astype(np.int32), 0, h - 1)
-    valid = (u >= 0.02) & (u <= 0.98) & (v >= 0.02) & (v <= 0.98)
-    return img[py, px], valid
+    # Recorta el borde de la silueta, donde el color ya se mezcla con el fondo
+    size = max(3, int(h * 0.004) * 2 + 1)
+    solid = np.asarray(Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.MinFilter(size))) > 0
+    px = pixels.round().astype(np.int64)
+    inside = (px[:, 0] >= 0) & (px[:, 0] < w) & (px[:, 1] >= 0) & (px[:, 1] < h)
+    x = np.clip(px[:, 0], 0, w - 1)
+    y = np.clip(px[:, 1], 0, h - 1)
+    return img[y, x], inside & solid[y, x]
 
 
 def find_view(image_paths: List[Path], keywords: Tuple[str, ...]) -> Optional[Path]:
@@ -201,76 +288,139 @@ def find_view(image_paths: List[Path], keywords: Tuple[str, ...]) -> Optional[Pa
     return None
 
 
+def _covered_by_arms(pixels: np.ndarray, photo: Dict[str, np.ndarray]) -> np.ndarray:
+    """Píxeles que en la foto caen sobre un antebrazo o una mano."""
+    points = _with_midpoints(photo)
+    radius = 0.2 * float(np.linalg.norm(points["shoulder"] - points["hip"]))
+    covered = np.zeros(len(pixels), dtype=bool)
+    for s in ("l", "r"):
+        start = points["elbow_" + s]
+        # Se prolonga más allá de la muñeca para incluir la mano
+        axis = (points["wrist_" + s] - start) * 1.7
+        t = np.clip((pixels - start) @ axis / max(float(axis @ axis), 1e-4), 0.0, 1.0)
+        covered |= np.linalg.norm(pixels - start - t[:, None] * axis, axis=1) < radius
+    return covered
+
+
+def infer_hidden_colors(
+    verts: np.ndarray,
+    normals: np.ndarray,
+    front_rgb: np.ndarray,
+    front_valid: np.ndarray,
+    ear_y: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Deduce lo que la foto frontal no enseña: la espalda, que casi nunca se fotografía, y las
+    zonas delanteras tapadas. Cada punto toma la mediana de los puntos visibles que tiene a su
+    altura, de modo que ropa y piel continúan por detrás pero logotipos, botones y rasgos no
+    se copian. La parte trasera de la cabeza usa el color de la coronilla (pelo, o piel si no hay).
+    Devuelve (colores, índices de los vértices deducidos).
+    """
+    hidden = np.flatnonzero((normals[:, 2] < 0.0) | ~front_valid)
+    skull = float(verts[:, 1].max()) - ear_y
+    above_ear = (verts[:, 1] - ear_y) / skull
+    # Ojos y boca no sirven para deducir la nuca: entre barbilla y frente no se toma color
+    face = (above_ear > -1.0) & (above_ear < 0.7)
+    source = np.flatnonzero((normals[:, 2] > 0.3) & front_valid & ~face)
+    if len(hidden) == 0 or len(source) == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros(0, dtype=np.int64)
+
+    # La altura pesa más que el ancho: así no se difuminan cintura, mangas ni bajos
+    axes = np.array([1.0, 2.5], dtype=np.float32)
+    src_xy = verts[source, :2] * axes
+    src_rgb = front_rgb[source]
+    k = min(60, len(source))
+    colors = np.empty((len(hidden), 3), dtype=np.float32)
+    for start in range(0, len(hidden), 512):
+        chunk = hidden[start:start + 512]
+        delta = verts[chunk, None, :2] * axes - src_xy[None, :, :]
+        nearest = np.argpartition((delta ** 2).sum(axis=2), k - 1, axis=1)[:, :k]
+        colors[start:start + 512] = np.median(src_rgb[nearest], axis=1)
+
+    crown = above_ear[source] >= 0.7
+    if np.any(crown):
+        nape = (normals[hidden, 2] < 0.0) & (above_ear[hidden] > -0.35)
+        colors[nape] = np.median(src_rgb[crown], axis=0)
+    return colors, hidden
+
+
 def bake_multiview_vertex_colors(
     mesh: trimesh.Trimesh,
     image_paths: List[Path],
+    joints: Dict[str, np.ndarray],
+    poses: Dict[str, Dict[str, object]],
     skin_fallback_rgb: Tuple[float, float, float] = (0.76, 0.62, 0.54),
 ) -> Dict[str, object]:
     """
     Aplica color por vértice directamente sobre \`mesh.visual.vertex_colors\`
     ponderando cada vista disponible según el coseno de la normal.
+    \`joints\` son las articulaciones de la malla en T y \`poses\` las detectadas en cada foto
+    ("front" / "side"): {"points": {nombre: (x, y) en píxeles}, "mask": silueta}.
     """
-    views: Dict[str, Path] = {}
     # Prefijo body_/face_ obligatorio: "front" a secas confundiría face_front con body_front
-    front = find_view(image_paths, ("body_front",))
-    back = find_view(image_paths, ("body_back",))
-    side = find_view(image_paths, ("body_side",))
+    views = {
+        key: path
+        for key, path in (
+            ("front", find_view(image_paths, ("body_front",))),
+            ("side", find_view(image_paths, ("body_side",))),
+        )
+        if path is not None
+    }
     face = find_view(image_paths, ("face_front", "face_three_quarter"))
-
-    if front:
-        views["front"] = front
-    if back:
-        views["back"] = back
-    if side:
-        views["side"] = side
-
-    if not views and not face:
-        return {"baked": False, "views": [], "note": "Sin fotos utilizables para proyectar color."}
+    # Sin articulaciones no se sabe dónde está el cuerpo: proyectar pintaría el fondo
+    skipped = [key for key in views if key not in poses]
 
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     normals = np.asarray(mesh.vertex_normals, dtype=np.float32)
-    vmin = verts.min(axis=0)
-    vmax = verts.max(axis=0)
-    span = np.maximum(vmax - vmin, 1e-4)
-
-    # Normaliza coordenadas [0,1] con pequeño margen para encuadrar la figura
-    nx = (verts[:, 0] - vmin[0]) / span[0]
-    ny = (verts[:, 1] - vmin[1]) / span[1]
-    nz = (verts[:, 2] - vmin[2]) / span[2]
+    ear_y = float(0.5 * (joints["ear_l"][1] + joints["ear_r"][1]))
+    skull = float(verts[:, 1].max()) - ear_y
 
     accum_color = np.zeros((len(verts), 3), dtype=np.float32)
     accum_weight = np.zeros((len(verts), 1), dtype=np.float32)
-
-    view_defs = {
-        "front": (nx, ny, np.maximum(normals[:, 2], 0.0)),
-        "back": (1.0 - nx, ny, np.maximum(-normals[:, 2], 0.0)),
-        # Un único perfil (mirando a la izquierda de la foto) reflejado en ambos costados
-        "side": (1.0 - nz, ny, np.abs(normals[:, 0])),
-    }
-
     used_views: List[str] = []
-    for key, (u, v, facing) in view_defs.items():
-        if key not in views:
-            continue
-        img = _load_rgb_array(views[key])
-        rgb, valid = _sample_orthographic(img, u, v)
-        w = (facing ** 1.6) * valid.astype(np.float32)
-        accum_color += rgb * w[:, None]
-        accum_weight += w[:, None]
-        used_views.append(key)
 
-    # Refuerzo opcional de tono en la región superior si hay primer plano facial
+    for key, path in views.items():
+        if key not in poses:
+            continue
+        img = _load_rgb_array(path)
+        pixels = _fit_vertices_to_photo(verts, joints, poses[key]["points"], key)
+        rgb, valid = _sample_person(img, poses[key]["mask"], pixels)
+        if key == "side":
+            # Un único perfil reflejado en ambos costados. Solo para cabeza y piernas: de lado,
+            # el brazo caído tapa el torso, y la mano puede tapar el muslo
+            valid &= np.abs(verts[:, 0]) < abs(float(joints["shoulder_l"][0]))
+            valid &= (verts[:, 1] < joints["hip_l"][1]) | (verts[:, 1] > joints["shoulder_l"][1])
+            valid &= ~_covered_by_arms(pixels, poses[key]["points"])
+            facing = np.abs(normals[:, 0])
+        else:
+            facing = np.maximum(normals[:, 2], 0.0)
+        w = ((facing ** 1.6) * valid)[:, None]
+        accum_color += rgb * w
+        accum_weight += w
+        used_views.append(key)
+        if key == "front":
+            hidden_rgb, hidden = infer_hidden_colors(verts, normals, rgb, valid, ear_y)
+            hidden_w = np.abs(normals[hidden, 2])[:, None] ** 1.6
+            accum_color[hidden] += hidden_rgb * hidden_w
+            accum_weight[hidden] += hidden_w
+            used_views.append("back_inferred")
+
+    # Refuerzo opcional del tono de la cara si hay primer plano facial
     if face is not None:
         face_img = _load_rgb_array(face)
         fh, fw, _ = face_img.shape
         crop = face_img[int(fh * 0.3):int(fh * 0.7), int(fw * 0.3):int(fw * 0.7)]
         if crop.size > 0:
             median_rgb = np.median(crop.reshape(-1, 3), axis=0)
-            head_mask = (ny > 0.80) & (normals[:, 2] > 0.15)
-            hw = (head_mask.astype(np.float32)) * 0.25
-            accum_color += median_rgb[None, :] * hw[:, None]
-            accum_weight += hw[:, None]
+            on_face = (verts[:, 1] > ear_y - 0.8 * skull) & (verts[:, 1] < ear_y + 0.4 * skull)
+            hw = (on_face & (normals[:, 2] > 0.15)).astype(np.float32)[:, None] * 0.25
+            accum_color += median_rgb[None, :] * hw
+            accum_weight += hw
             used_views.append("face_tint")
+
+    warning = f" Sin persona detectada en: {', '.join(skipped)}." if skipped else ""
+    if not used_views:
+        return {"baked": False, "views": [], "note": "Sin fotos utilizables para proyectar color." + warning}
 
     base_rgb = np.array(skin_fallback_rgb, dtype=np.float32)
     if accum_weight.sum() > 0:
@@ -294,7 +444,7 @@ def bake_multiview_vertex_colors(
     return {
         "baked": True,
         "views": used_views,
-        "note": f"Color por vértice proyectado desde: {', '.join(used_views)}.",
+        "note": f"Color por vértice proyectado desde: {', '.join(used_views)}." + warning,
     }
 `;
 
@@ -314,6 +464,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from PIL import Image, ImageOps
 import torch
 import trimesh
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -376,52 +527,62 @@ def check_models() -> dict:
     return {"smplx": smplx_ok, "mica": mica_ok}
 
 
-def extract_body_ratios_mediapipe(front_image: Optional[Path]) -> Tuple[Optional[Dict[str, float]], str]:
-    """
-    Extrae proporciones 2D básicas (hombros/torso, cadera/torso) usando MediaPipe Pose en CPU
-    si está instalado. Devuelve None de forma limpia si no está disponible.
-    """
-    if front_image is None or not front_image.exists():
-        return None, "Sin vista frontal corporal para medir proporciones."
+# Articulación -> (landmark de MediaPipe Pose, índice en \`joints\` de SMPL-X)
+BODY_POINTS = {
+    "nose": (0, 55),
+    "ear_l": (7, 59), "ear_r": (8, 58),
+    "shoulder_l": (11, 16), "shoulder_r": (12, 17),
+    "elbow_l": (13, 18), "elbow_r": (14, 19),
+    "wrist_l": (15, 20), "wrist_r": (16, 21),
+    "hip_l": (23, 1), "hip_r": (24, 2),
+    "knee_l": (25, 4), "knee_r": (26, 5),
+    "ankle_l": (27, 7), "ankle_r": (28, 8),
+}
 
+
+def detect_body_pose(image: Optional[Path]) -> Tuple[Optional[Dict[str, object]], str]:
+    """
+    Detecta en CPU las articulaciones (en píxeles) y la silueta de la persona con MediaPipe Pose.
+    Devuelve None de forma limpia si no hay foto, librería o persona.
+    """
+    if image is None or not image.exists():
+        return None, "Sin foto corporal."
     try:
-        import cv2
-        import mediapipe as mp
-    except Exception:
-        return None, "MediaPipe/OpenCV no instalados (betas neutras; opcional en requirements.txt)."
+        # MediaPipe 1.x eliminó este módulo: hace falta la versión fijada en requirements.txt
+        from mediapipe.python.solutions.pose import Pose
+    except ImportError:
+        return None, "MediaPipe no disponible: reinstala con pip install -r requirements.txt."
 
-    img_bgr = cv2.imread(str(front_image))
-    if img_bgr is None:
-        return None, "No se pudo abrir la foto frontal con OpenCV."
+    img = np.ascontiguousarray(ImageOps.exif_transpose(Image.open(image)).convert("RGB"))
+    with Pose(static_image_mode=True, model_complexity=1, enable_segmentation=True) as pose:
+        res = pose.process(img)
+    if not res.pose_landmarks or res.segmentation_mask is None:
+        return None, "MediaPipe no detectó a ninguna persona en la foto."
 
-    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-    with mp.solutions.pose.Pose(static_image_mode=True, model_complexity=1) as pose:
-        res = pose.process(img_rgb)
-        if not res.pose_landmarks:
-            return None, "MediaPipe no detectó landmarks corporales en la foto frontal."
+    h, w = img.shape[:2]
+    lm = res.pose_landmarks.landmark
+    points = {
+        name: np.array([lm[i].x * w, lm[i].y * h], dtype=np.float32)
+        for name, (i, _) in BODY_POINTS.items()
+    }
+    return {"points": points, "mask": np.asarray(res.segmentation_mask) > 0.6}, "Persona detectada."
 
-        lm = res.pose_landmarks.landmark
-        l_sh, r_sh = lm[11], lm[12]
-        l_hip, r_hip = lm[23], lm[24]
-        l_ank, r_ank = lm[27], lm[28]
 
-        def dist(a, b):
-            return float(np.hypot(a.x - b.x, a.y - b.y))
+def body_ratios(points: Dict[str, np.ndarray]) -> Dict[str, float]:
+    """Proporciones 2D de hombros, cadera y pierna respecto al torso."""
 
-        sh_w = dist(l_sh, r_sh)
-        hip_w = dist(l_hip, r_hip)
-        mid_sh_y = 0.5 * (l_sh.y + r_sh.y)
-        mid_hip_y = 0.5 * (l_hip.y + r_hip.y)
-        mid_ank_y = 0.5 * (l_ank.y + r_ank.y)
-        torso_h = max(abs(mid_hip_y - mid_sh_y), 1e-3)
-        leg_h = max(abs(mid_ank_y - mid_hip_y), 1e-3)
+    def dist(a, b):
+        return float(np.linalg.norm(a - b))
 
-        ratios = {
-            "shoulder_to_torso": round(sh_w / torso_h, 4),
-            "hip_to_torso": round(hip_w / torso_h, 4),
-            "leg_to_torso": round(leg_h / torso_h, 4),
-        }
-        return ratios, f"Landmarks detectados ({ratios})."
+    mid_sh = 0.5 * (points["shoulder_l"] + points["shoulder_r"])
+    mid_hip = 0.5 * (points["hip_l"] + points["hip_r"])
+    mid_ank = 0.5 * (points["ankle_l"] + points["ankle_r"])
+    torso_h = max(dist(mid_sh, mid_hip), 1e-3)
+    return {
+        "shoulder_to_torso": round(dist(points["shoulder_l"], points["shoulder_r"]) / torso_h, 4),
+        "hip_to_torso": round(dist(points["hip_l"], points["hip_r"]) / torso_h, 4),
+        "leg_to_torso": round(dist(mid_hip, mid_ank) / torso_h, 4),
+    }
 
 
 def fit_smplx_betas_from_ratios(
@@ -510,11 +671,18 @@ def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Pa
         JOBS[job_id]["status"] = "running"
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        # Fase 1: Landmarks corporales 2D (MediaPipe CPU opcional)
+        # Fase 1: Articulaciones y silueta en las fotos (MediaPipe, CPU)
         JOBS[job_id].update({"stage": "Fase 1/4: Extracción de proporciones 2D (CPU)", "progress": 18})
         front_body = find_view(image_paths, ("body_front",))
         face_img = find_view(image_paths, ("face_front", "face_three_quarter"))
-        ratios, landmark_note = extract_body_ratios_mediapipe(front_body)
+        poses = {}
+        front_pose, landmark_note = detect_body_pose(front_body)
+        if front_pose is not None:
+            poses["front"] = front_pose
+        side_pose, _ = detect_body_pose(find_view(image_paths, ("body_side",)))
+        if side_pose is not None:
+            poses["side"] = side_pose
+        ratios = body_ratios(front_pose["points"]) if front_pose is not None else None
         clear_vram()
 
         # Fase 2: MICA (FLAME2020 metric face reconstruction) en subproceso
@@ -559,6 +727,7 @@ def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Pa
         with torch.inference_mode():
             output = model(betas=betas_tensor, return_verts=True)
             vertices = output.vertices[0].detach().cpu().numpy()
+            joints_3d = output.joints[0].detach().cpu().numpy()
             faces = model.faces
             betas_list = [round(float(x), 4) for x in betas_tensor[0].detach().cpu().numpy()]
 
@@ -568,7 +737,8 @@ def run_reconstruction_pipeline(job_id: str, job_dir: Path, image_paths: List[Pa
         # Fase 4: Proyección multivista de color sobre vértices y exportación GLB
         JOBS[job_id].update({"stage": "Fase 4/4: Proyección de color multivista y exportación GLB", "progress": 88})
         mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-        bake_info = bake_multiview_vertex_colors(mesh, image_paths)
+        joints = {name: joints_3d[j] for name, (_, j) in BODY_POINTS.items()}
+        bake_info = bake_multiview_vertex_colors(mesh, image_paths, joints, poses)
         mesh.export(str(out_glb))
 
         meta = {
@@ -680,9 +850,8 @@ smplx>=0.1.28
 # pip install --no-build-isolation chumpy
 insightface>=0.7.3
 onnxruntime-gpu>=1.19.0
-# Opcional — activa el ajuste automático de betas SMPL-X desde landmarks 2D:
-# opencv-python-headless>=4.10.0
-# mediapipe>=0.10.14
+# Articulaciones y silueta de las fotos. Las versiones 1.x quitaron el módulo que usa el servidor:
+mediapipe==0.10.21
 # Instala PyTorch CUDA acorde a tu driver (RTX 5070 / Blackwell requiere CUDA 12.8+):
 # pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/cu128
 `;
@@ -715,7 +884,7 @@ Este servidor local ejecuta **SMPL-X** + **MICA (FLAME2020)** + **proyección mu
 ## 2. Archivos incluidos en este paquete
 - \`companion_server.py\` — API FastAPI (con cabecera PNA para \`localhost\`), ajuste ligero en PyTorch de \`betas\` SMPL-X y control secuencial de VRAM.
 - \`mica_runner.py\` — envoltorio aislado en subproceso para **Zielon/MICA (FLAME2020)** con limpieza CUDA automática.
-- \`texture_baker.py\` — proyección ortográfica frontal/lateral/espalda hacia colores de vértice del \`.glb\` (solo requiere NumPy + Pillow + Trimesh).
+- \`texture_baker.py\` — proyección frontal y lateral, encajada con las articulaciones de cada foto, hacia colores de vértice del \`.glb\`, con la espalda deducida de la frontal (solo requiere NumPy + Pillow + Trimesh).
 - \`requirements.txt\`, \`start_windows.bat\`, \`start_linux.sh\`.
 
 ## 3. Instalación de entorno
@@ -728,9 +897,6 @@ pip install --pre torch torchvision --index-url https://download.pytorch.org/whl
 
 # Dependencias del servidor compañero
 pip install -r requirements.txt
-
-# Opcional: activa ajuste automático de proporciones corporales con MediaPipe
-pip install opencv-python-headless mediapipe
 \`\`\`
 
 ## 4. Descarga de pesos oficiales (licencia gratuita de investigación)

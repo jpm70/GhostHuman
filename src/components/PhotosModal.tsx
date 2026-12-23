@@ -108,7 +108,7 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
               Fotos multi-ángulo para SMPL-X + MICA
             </h2>
             <p className="text-xs text-[#9ca3af] mt-1">
-              Tus imágenes permanecen en local: se redimensionan en el navegador para proteger los 8 GB de VRAM y se envían solo a tu servidor compañero ({companionUrl}).
+              Tus imágenes permanecen en local: se redimensionan en el navegador para proteger los 8 GB de VRAM y se envían solo a tu servidor compañero ({companionUrl}). No hace falta foto de espaldas: su color se deduce de la frontal.
             </p>
           </div>
           <button
@@ -181,8 +181,8 @@ export const PhotosModal: React.FC<PhotosModalProps> = ({
           </div>
         )}
 
-        {/* 5-angle slots grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        {/* Casillas de fotos */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {photos.map((slot) => (
             <div
               key={slot.id}

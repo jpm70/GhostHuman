@@ -106,12 +106,20 @@ function signedDistance(p: THREE.Vector3, s: Surface, outNormal: THREE.Vector3):
 }
 
 /** Mueve los vértices de `geo` para que queden a `side * gap` o más de la otra superficie. */
-function separate(geo: THREE.BufferGeometry, other: THREE.BufferGeometry, side: 1 | -1, gap: number): void {
+function separate(
+  geo: THREE.BufferGeometry,
+  other: THREE.BufferGeometry,
+  side: 1 | -1,
+  gap: number,
+  only?: ArrayLike<number>
+): void {
   const surface = buildSurface(other);
   const pos = geo.attributes.position.array as Float32Array;
   const [lo, hi] = yRange(surface.pos);
   const normal = new THREE.Vector3();
-  for (let i = 0; i < pos.length; i += 3) {
+  const count = only ? only.length : pos.length / 3;
+  for (let n = 0; n < count; n++) {
+    const i = (only ? only[n] : n) * 3;
     if (pos[i + 1] < lo - 0.02 || pos[i + 1] > hi + 0.02) continue;
     const d = signedDistance(_p.fromArray(pos, i), surface, normal);
     if (d === null) continue;
@@ -129,4 +137,16 @@ function separate(geo: THREE.BufferGeometry, other: THREE.BufferGeometry, side: 
 export function layerTopOverBottom(top: THREE.BufferGeometry, bottom: THREE.BufferGeometry): void {
   separate(top, bottom, 1, LAYER_GAP);
   separate(bottom, top, -1, LAYER_GAP * 0.75);
+}
+
+/**
+ * Mete bajo la prenda los vértices indicados del cuerpo. La malla de la ropa es más basta que la
+ * piel y, donde el cuerpo se curva mucho, sus triángulos la atraviesan.
+ */
+export function tuckBodyUnder(
+  body: THREE.BufferGeometry,
+  garment: THREE.BufferGeometry,
+  vertices: ArrayLike<number>
+): void {
+  separate(body, garment, -1, LAYER_GAP, vertices);
 }
