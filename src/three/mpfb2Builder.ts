@@ -6,11 +6,11 @@ import {
   ViewMode,
 } from '../types/character';
 import {
-  createFabricBumpTexture,
   createHairCardAlphaTexture,
-  createHairStrandTexture,
 } from './proceduralTextures';
-import { layerTopOverBottom, tuckBodyUnder } from './garmentLayers';
+import { createEyelashGeometry } from './eyelashes';
+import { finishGarmentEdges, layerTopOverBottom, tuckBodyUnder } from './garmentLayers';
+import { applyFabricDetail, applyFuzz, createSurfaceDetail, injectSkinDetail, type SurfaceDetail } from './surfaceDetail';
 
 type Span = [number, number];
 
@@ -161,58 +161,6 @@ function rgbCss(r: number, g: number, b: number, a = 1): string {
 }
 
 /**
- * Generates a tileable skin micro-pore bump texture for close-up realism.
- */
-function createTileablePoreBumpTexture(size: number, maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-  const data = img.data;
-
-  // Deterministic pseudo-random pores + fine epidermal cells
-  let seed = 1337;
-  const rand = () => {
-    seed = (seed * 16807) % 2147483647;
-    return (seed - 1) / 2147483646;
-  };
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const idx = (y * size + x) * 4;
-      const w1 = Math.sin((x / size) * Math.PI * 16) * Math.cos((y / size) * Math.PI * 16);
-      const w2 = Math.sin(((x + y) / size) * Math.PI * 48);
-      const grain = (rand() - 0.5) * 34;
-      const val = Math.max(0, Math.min(255, Math.round(145 + w1 * 14 + w2 * 8 + grain)));
-      data[idx] = val;
-      data[idx + 1] = val;
-      data[idx + 2] = val;
-      data[idx + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-
-  // Fine pore pits
-  ctx.fillStyle = 'rgba(40,40,40,0.22)';
-  for (let i = 0; i < 4200; i++) {
-    const px = rand() * size;
-    const py = rand() * size;
-    const r = 0.6 + rand() * 1.1;
-    ctx.beginPath();
-    ctx.arc(px, py, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(9, 9);
-  tex.anisotropy = Math.min(8, maxAnisotropy);
-  return tex;
-}
-
-/**
  * Crops the upper-right photorealistic MakeHuman eye from eye_iris.png (1024x1024)
  * and re-maps it onto an equirectangular sphere UV with 0.5 horizontal compensation
  * and live iris color tinting (preserving veined white sclera and black pupil).
@@ -234,7 +182,7 @@ function createMpfb2EyeTexture(
   const d = imgData.data;
   const target = new THREE.Color(irisHex);
   const tHsl = { h: 0, s: 0, l: 0 };
-  target.getHSL(tHsl);
+  target.getHSL(tHsl, THREE.SRGBColorSpace);
 
   const cx = cropSize * 0.5;
   const cy = cropSize * 0.5;
@@ -246,7 +194,12 @@ function createMpfb2EyeTexture(
       const dx = x - cx;
       const dy = y - cy;
       const dist = Math.hypot(dx, dy);
-      if (dist > pupilR && dist < irisR * 0.96) {
+      if (dist <= pupilR) {
+        // La pupila de la foto deja un cerco rojizo
+        const idx = (y * cropSize + x) * 4;
+        const lum = (d[idx] * 0.3 + d[idx + 1] * 0.5 + d[idx + 2] * 0.2) * 0.35;
+        d[idx] = d[idx + 1] = d[idx + 2] = Math.round(lum);
+      } else if (dist < irisR * 0.96) {
         const idx = (y * cropSize + x) * 4;
         const r = d[idx] / 255;
         const g = d[idx + 1] / 255;
@@ -254,13 +207,12 @@ function createMpfb2EyeTexture(
         const lum = r * 0.32 + g * 0.52 + b * 0.16;
         // Blend iris texture luminance with target iris hue while keeping dark limbal ring & stroma fibers
         const limbal = dist > irisR * 0.8 ? 1 - (dist - irisR * 0.8) / (irisR * 0.18) : 1;
-        const strength = Math.min(1, lum * 2.4 + 0.15) * Math.max(0.25, limbal);
         const tinted = new THREE.Color().setHSL(
           tHsl.h,
           Math.min(0.88, tHsl.s * 0.92 + 0.08),
           Math.min(0.76, Math.max(0.05, tHsl.l * (0.45 + lum * 2.2) * Math.max(0.32, limbal)))
         );
-        const mix = 0.78 * Math.min(1, (dist - pupilR) / (cropSize * 0.02)) * strength;
+        const mix = 0.94;
         d[idx] = Math.round((r * (1 - mix) + tinted.r * mix) * 255);
         d[idx + 1] = Math.round((g * (1 - mix) + tinted.g * mix) * 255);
         d[idx + 2] = Math.round((b * (1 - mix) + tinted.b * mix) * 255);
@@ -269,27 +221,30 @@ function createMpfb2EyeTexture(
   }
   cctx.putImageData(imgData, 0, 0);
 
-  // Place onto 512x256 equirectangular canvas with 0.5 X compensation for SphereGeometry
+  // En la esfera, 2:1 ya son los mismos grados por píxel en ambos ejes: el iris va sin deformar
+  const outW = 2048;
+  const outH = 1024;
   const out = document.createElement('canvas');
-  out.width = 512;
-  out.height = 256;
+  out.width = outW;
+  out.height = outH;
   const octx = out.getContext('2d')!;
-  octx.fillStyle = '#ddd7d1';
-  octx.fillRect(0, 0, 512, 256);
-
-  // Subtle sclera ambient tint
-  const grad = octx.createRadialGradient(256, 128, 12, 256, 128, 160);
+  const grad = octx.createRadialGradient(outW / 2, outH / 2, 48, outW / 2, outH / 2, 640);
   grad.addColorStop(0, '#ebe6e1');
   grad.addColorStop(0.65, '#dfd7cf');
   grad.addColorStop(1, '#c8b6ab');
   octx.fillStyle = grad;
-  octx.fillRect(0, 0, 512, 256);
+  octx.fillRect(0, 0, outW, outH);
 
-  octx.save();
-  octx.translate(256, 128);
-  octx.scale(0.5, 1);
-  octx.drawImage(cropCanvas, -124, -124, 248, 248);
-  octx.restore();
+  // Difumina el borde de la foto sobre el blanco del ojo
+  cctx.globalCompositeOperation = 'destination-in';
+  const fade = cctx.createRadialGradient(cx, cy, cropSize * 0.34, cx, cy, cropSize * 0.5);
+  fade.addColorStop(0, 'rgba(0,0,0,1)');
+  fade.addColorStop(1, 'rgba(0,0,0,0)');
+  cctx.fillStyle = fade;
+  cctx.fillRect(0, 0, cropSize, cropSize);
+  // Iris de unos 12 mm de diámetro
+  const eyeSize = 670;
+  octx.drawImage(cropCanvas, (outW - eyeSize) / 2, (outH - eyeSize) / 2, eyeSize, eyeSize);
 
   const tex = new THREE.CanvasTexture(out);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -306,7 +261,7 @@ function createTintedHairTexture(
   hairHex: string,
   maxAnisotropy: number
 ): THREE.CanvasTexture {
-  const maxDim = 1024;
+  const maxDim = 2048;
   const scale = Math.min(1, maxDim / Math.max(sourceImg.naturalWidth || 512, sourceImg.naturalHeight || 512));
   const w = Math.max(16, Math.round((sourceImg.naturalWidth || 512) * scale));
   const h = Math.max(16, Math.round((sourceImg.naturalHeight || 512) * scale));
@@ -331,22 +286,21 @@ function createTintedHairTexture(
   }
   const avgLum = Math.max(0.14, Math.min(0.75, cnt > 0 ? sumLum / cnt : 0.38));
 
-  const target = new THREE.Color(hairHex);
-  const tr = target.r;
-  const tg = target.g;
-  const tb = target.b;
+  // Los píxeles del lienzo son sRGB: usar los componentes lineales oscurecía y enrojecía el color
+  const { r: tr, g: tg, b: tb } = new THREE.Color(hairHex).getRGB({ r: 0, g: 0, b: 0 }, THREE.SRGBColorSpace);
+
+  const contrast = 0.62 - 0.34 * clamp01((0.299 * tr + 0.587 * tg + 0.114 * tb) * 1.4);
 
   for (let i = 0; i < d.length; i += 4) {
     const a = d[i + 3];
     if (a < 4) continue;
     const lum = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
-    const norm = Math.min(2.15, lum / avgLum);
-    // Lift highlight contrast subtly so individual locks stay legible even on dark hair
-    const shade = Math.pow(Math.max(0.08, norm), 0.88) * 1.08;
-    const hiBoost = norm > 1.3 ? (norm - 1.3) * 0.18 : 0;
-    d[i] = Math.round(clamp01(tr * shade + hiBoost) * 255);
-    d[i + 1] = Math.round(clamp01(tg * shade + hiBoost) * 255);
-    d[i + 2] = Math.round(clamp01(tb * shade + hiBoost) * 255);
+    const norm = Math.min(1.7, lum / avgLum);
+    // La textura trae brillos y sombras pintados: se suavizan, y más en pelo claro, donde parecían metal
+    const shade = Math.pow(Math.max(0.12, norm), contrast) * 0.82;
+    d[i] = Math.round(clamp01(tr * shade) * 255);
+    d[i + 1] = Math.round(clamp01(tg * Math.pow(shade, 1.06)) * 255);
+    d[i + 2] = Math.round(clamp01(tb * shade) * 255);
   }
   ctx.putImageData(imgData, 0, 0);
 
@@ -418,7 +372,7 @@ function paintZoneMask(
   // Convert luminance mask into alpha channel
   const id = sctx.createImageData(mask.w, mask.h);
   const px = id.data;
-  const col = new THREE.Color(fillCss);
+  const col = new THREE.Color(fillCss).getRGB({ r: 0, g: 0, b: 0 }, THREE.SRGBColorSpace);
   const tr = Math.round(col.r * 255);
   const tg = Math.round(col.g * 255);
   const tb = Math.round(col.b * 255);
@@ -466,7 +420,6 @@ const UNIT_AXES: readonly number[] = [1, 1, 1];
 const BUST_AXIS_SCALE: readonly number[] = [1, 0.35, 1.15];
 
 export class Mpfb2HumanBuilder {
-  private chestVertices: number[] | null = null;
   private assets: LoadedMpfb2Assets | null = null;
   private loadingPromise: Promise<void> | null = null;
   private maxAnisotropy: number;
@@ -480,10 +433,9 @@ export class Mpfb2HumanBuilder {
   private skinNormalFemaleTex: THREE.Texture | null = null;
   private skinNormalMaleTex: THREE.Texture | null = null;
   private sssTex: THREE.Texture | null = null;
-  private skinBumpTex: THREE.CanvasTexture;
+  private detail: SurfaceDetail;
+  private lashGeometry: THREE.BufferGeometry | null = null;
   private eyeTex: THREE.CanvasTexture | null = null;
-  private fabricBumpTex: THREE.CanvasTexture;
-  private hairStrandTex: THREE.CanvasTexture;
   private hairCardAlphaTex: THREE.CanvasTexture;
 
   private lastSkinKey = '';
@@ -528,9 +480,7 @@ export class Mpfb2HumanBuilder {
     this.maskScratch.width = 1024;
     this.maskScratch.height = 1024;
 
-    this.skinBumpTex = createTileablePoreBumpTexture(512, maxAnisotropy);
-    this.fabricBumpTex = createFabricBumpTexture(maxAnisotropy);
-    this.hairStrandTex = createHairStrandTexture(maxAnisotropy);
+    this.detail = createSurfaceDetail(maxAnisotropy);
     this.hairCardAlphaTex = createHairCardAlphaTexture(maxAnisotropy);
   }
 
@@ -811,7 +761,7 @@ export class Mpfb2HumanBuilder {
       Math.max(0, srgbTarget.g * 0.44 + 0.04),
       Math.max(0, srgbTarget.b * 0.48 + 0.05)
     );
-    paintZoneMask(ctx, this.maskScratch, assets.images.lips, lipTint, 0.2 + lipBias * 0.14);
+    paintZoneMask(ctx, this.maskScratch, assets.images.lips, lipTint, 0.14 + lipBias * 0.12);
 
     // Keep nails softly tinted without hiding real photographic nail bed gradients
     const nailTint = rgbCss(
@@ -849,7 +799,7 @@ export class Mpfb2HumanBuilder {
     paintZoneMask(rCtx, this.maskScratch, assets.images.eyelids, `rgb(${lidR},${lidR},${lidR})`, 0.55);
 
     // Lips noticeably smoother / subtly moist
-    const lipR = Math.round(clamp01(0.25) * 255);
+    const lipR = Math.round(clamp01(0.46) * 255);
     paintZoneMask(rCtx, this.maskScratch, assets.images.lips, `rgb(${lipR},${lipR},${lipR})`, 0.88);
 
     // Fingernails & toenails crisp glossy keratin
@@ -952,18 +902,6 @@ export class Mpfb2HumanBuilder {
     const tex = createTintedHairTexture(img, colorHex, this.maxAnisotropy);
     this.tintedHairTexCache.set(key, tex);
     return tex;
-  }
-
-  /** Vértices de la piel del pecho, los que mueve el deslizador «Pecho». */
-  private getChestVertices(): number[] {
-    if (this.chestVertices) return this.chestVertices;
-    const { bodySrcVertIndices, morphViews } = this.assets!;
-    const zone = new Set([...morphViews.bust_incr.indices, ...morphViews.pec_incr.indices]);
-    this.chestVertices = [];
-    bodySrcVertIndices.forEach((src, i) => {
-      if (zone.has(src)) this.chestVertices!.push(i);
-    });
-    return this.chestVertices;
   }
 
   private applyMorphDelta(
@@ -1224,15 +1162,20 @@ export class Mpfb2HumanBuilder {
       normalScale: new THREE.Vector2(normalStrength, normalStrength),
       metalness: 0.0,
       specularIntensity: 0.62,
-      sheen: 0.14,
+      sheen: 0.08,
       sheenRoughness: 0.66,
       sheenColor: skinColLinear.clone().lerp(new THREE.Color('#ffd6c4'), 0.42),
       clearcoat: 0.0,
     });
     if (this.sssTex) {
       const sssMapUniform = this.sssTex;
-      skinMat.customProgramCacheKey = () => 'mpfb2-skin-sss-v1';
+      skinMat.customProgramCacheKey = () => 'mpfb2-skin-sss-v2';
       skinMat.onBeforeCompile = (shader) => {
+        injectSkinDetail(shader, {
+          detail: this.detail,
+          poreDepth: 0.00001 + params.face.poreDetail * 0.00005,
+          mottling: 0.3 + params.face.ageFeel * 0.3,
+        });
         shader.uniforms.uSssMap = { value: sssMapUniform };
         shader.uniforms.uSssColor = { value: sssColor };
         shader.uniforms.uSssStrength = { value: sssStrength };
@@ -1322,32 +1265,30 @@ export class Mpfb2HumanBuilder {
     this.rightEyeMesh = rEye;
 
     // Real MPFB2 eyelash geometry locked to head bone
-    const lashGeo = new THREE.BufferGeometry();
-    const lashPos = new Float32Array(assets.lashSrcVertIndices.length * 3);
-    for (let i = 0; i < assets.lashSrcVertIndices.length; i++) {
-      const lx = assets.lashBasePos[i * 3] * heightScale - headWorld.x;
-      const ly = (assets.lashBasePos[i * 3 + 1] - minY) * heightScale - headWorld.y;
-      const lz = assets.lashBasePos[i * 3 + 2] * heightScale - headWorld.z;
-      lashPos[i * 3] = lx;
-      lashPos[i * 3 + 1] = ly;
-      lashPos[i * 3 + 2] = lz;
+    this.lashGeometry ??= createEyelashGeometry(assets.lashBasePos, assets.lashIndices, assets.meta.leftEyeCenter);
+    const lashGeo = this.lashGeometry.clone();
+    const lashPos = lashGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < lashPos.count; i++) {
+      // Cada pestaña acompaña a su ojo aunque cambien el tamaño o la separación
+      const left = lashPos.getX(i) > 0;
+      const base = left ? assets.meta.leftEyeCenter : assets.meta.rightEyeCenter;
+      const eye = left ? lEyeWorld : rEyeWorld;
+      lashPos.setXYZ(
+        i,
+        (lashPos.getX(i) - base[0]) * heightScale + eye.x - headWorld.x,
+        (lashPos.getY(i) - base[1]) * heightScale + eye.y - headWorld.y,
+        (lashPos.getZ(i) - base[2]) * heightScale + eye.z - headWorld.z
+      );
     }
-    lashGeo.setAttribute('position', new THREE.BufferAttribute(lashPos, 3));
-    lashGeo.setIndex(new THREE.BufferAttribute(assets.lashIndices.slice(), 1));
     lashGeo.computeVertexNormals();
     const lashMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(params.hair.color).multiplyScalar(0.32),
-      roughness: 0.65,
+      color: new THREE.Color(params.hair.color).multiplyScalar(0.3).lerp(new THREE.Color('#120c0a'), 0.5),
+      roughness: 0.55,
       side: THREE.DoubleSide,
     });
     lashMat.userData.role = 'lash';
     const lashMesh = new THREE.Mesh(lashGeo, lashMat);
     lashMesh.name = 'MPFB2_Eyelashes';
-    // Match tiny eye offset shift from morphs
-    const avgShiftX = (lEyeWorld.x - assets.meta.leftEyeCenter[0] * heightScale + rEyeWorld.x - assets.meta.rightEyeCenter[0] * heightScale) * 0.5;
-    const avgShiftY = (lEyeWorld.y - (assets.meta.leftEyeCenter[1] - minY) * heightScale + rEyeWorld.y - (assets.meta.rightEyeCenter[1] - minY) * heightScale) * 0.5;
-    const avgShiftZ = (lEyeWorld.z - assets.meta.leftEyeCenter[2] * heightScale + rEyeWorld.z - assets.meta.rightEyeCenter[2] * heightScale) * 0.5;
-    lashMesh.position.set(avgShiftX, avgShiftY, avgShiftZ);
     headBone.add(lashMesh);
 
     // Genuine CC0 MakeHuman eyebrows fitted via .mhclo anchors; fall back to tube brows while loading
@@ -1398,7 +1339,9 @@ export class Mpfb2HumanBuilder {
     }
 
     // 7) Real CC0 MakeHuman hair fitted via exact .mhclo barycentric anchors onto morphed srcPos
-    if (params.hair.style !== 'none') {
+    if (params.hair.style === 'buzz') {
+      root.add(this.buildBuzzCut(params, bodyGeo, lEyeWorld, skeleton, bindIdentity, heightScale));
+    } else if (params.hair.style !== 'none') {
       const styleId = params.hair.style;
       const loadedHair = this.hairCache.get(styleId);
       if (loadedHair) {
@@ -1449,18 +1392,24 @@ export class Mpfb2HumanBuilder {
     }
 
     // 8) Fitted zero-clip SkinnedMesh garments extracted from the exact morphed body
-    const makeFabricMat = (color: string, finish: FabricFinish, role: string) => {
+    const makeFabricMat = (color: string, finish: FabricFinish, role: string, weave: 'jersey' | 'twill', denim = false) => {
+      const cotton = finish === 'cotton';
+      const relief = finish === 'leather' ? this.detail.leather : cotton ? this.detail[weave] : null;
       const mat = new THREE.MeshPhysicalMaterial({
         color,
-        roughness: finish === 'leather' ? 0.34 : finish === 'satin' ? 0.38 : 0.84,
-        metalness: finish === 'leather' ? 0.06 : finish === 'satin' ? 0.14 : 0.0,
-        bumpMap: this.fabricBumpTex,
-        bumpScale: finish === 'leather' ? 0.0022 : 0.0038,
-        sheen: finish === 'cotton' ? 0.38 : 0.18,
-        sheenRoughness: 0.72,
-        clearcoat: finish === 'leather' ? 0.25 : 0.0,
+        roughness: finish === 'leather' ? 0.46 : finish === 'satin' ? 0.5 : 0.84,
+        specularIntensity: finish === 'satin' ? 0.6 : 1,
+        metalness: 0,
+        map: cotton && denim ? this.detail.twillShade : null,
+        normalMap: relief,
+        normalScale: new THREE.Vector2(1, 1).multiplyScalar(finish === 'leather' ? 0.4 : weave === 'twill' && !denim ? 0.25 : 0.7),
+        sheen: finish === 'leather' ? 0 : cotton ? 0.2 : 0.35,
+        sheenRoughness: cotton ? 0.8 : 0.4,
+        sheenColor: new THREE.Color(color).lerp(new THREE.Color('#ffffff'), 0.3),
+        clearcoat: finish === 'leather' ? 0.12 : 0.0,
         side: THREE.DoubleSide,
       });
+      applyFabricDetail(mat, finish === 'leather' ? 0.003 : finish === 'satin' ? 0.0065 : 0.005);
       mat.userData.role = role;
       return mat;
     };
@@ -1527,7 +1476,7 @@ export class Mpfb2HumanBuilder {
     let topMesh: THREE.SkinnedMesh | null = null;
 
     if (params.clothing.bottom === 'trousers') {
-      const mat = makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing');
+      const mat = makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing', 'twill', true);
       const loadedTrousers = this.extrasCache.get('trousers');
       if (loadedTrousers) {
         bottomMesh = this.buildCc0AddonMesh(loadedTrousers, srcPos, skeleton, bindIdentity, mat, {
@@ -1543,13 +1492,13 @@ export class Mpfb2HumanBuilder {
       bottomMesh = addGarmentShell(
         'bottom_base',
         0.0055,
-        makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing'),
+        makeFabricMat(params.clothing.bottomColor, params.clothing.bottomFinish, 'clothing', 'jersey'),
         'MPFB2_bottom_base'
       );
     }
 
     if (params.clothing.top === 'tshirt' || params.clothing.top === 'jacket') {
-      const mat = makeFabricMat(params.clothing.topColor, params.clothing.topFinish, 'clothing');
+      const mat = makeFabricMat(params.clothing.topColor, params.clothing.topFinish, 'clothing', params.clothing.top === 'jacket' ? 'twill' : 'jersey');
       const extraId =
         params.clothing.top === 'jacket'
           ? 'coat'
@@ -1576,13 +1525,17 @@ export class Mpfb2HumanBuilder {
       topMesh = addGarmentShell(
         'top_base',
         0.0065,
-        makeFabricMat(params.clothing.topColor, params.clothing.topFinish, 'clothing'),
+        makeFabricMat(params.clothing.topColor, params.clothing.topFinish, 'clothing', 'jersey'),
         'MPFB2_top_base'
       );
     }
 
-    if (topMesh) tuckBodyUnder(bodyGeo, topMesh.geometry, this.getChestVertices());
     if (topMesh && bottomMesh) layerTopOverBottom(topMesh.geometry, bottomMesh.geometry);
+    // Si la prenda apenas cubre, el resto de vértices queda fuera de su alcance y no se toca
+    if (topMesh) tuckBodyUnder(bodyGeo, topMesh.geometry);
+    if (bottomMesh) tuckBodyUnder(bodyGeo, bottomMesh.geometry);
+    if (topMesh) finishGarmentEdges(topMesh.geometry);
+    if (bottomMesh) finishGarmentEdges(bottomMesh.geometry);
 
     if (params.clothing.shoes !== 'none') {
       const isBoots = params.clothing.shoes === 'boots';
@@ -1771,6 +1724,112 @@ export class Mpfb2HumanBuilder {
     return mesh;
   }
 
+  /**
+   * Brillo de pelo: alargado a lo ancho del mechón y teñido con su color, sin reflejo metálico.
+   * `rotation` orienta el brillo según cómo reparte la textura cada peinado.
+   */
+  private hairFinish(params: CharacterParams, rotation: number): Partial<THREE.MeshPhysicalMaterialParameters> {
+    const tint = new THREE.Color(params.hair.color).lerp(new THREE.Color('#fff4e8'), 0.8);
+    return {
+      roughness: Math.max(0.55, params.hair.roughness),
+      metalness: 0,
+      anisotropy: 0.5,
+      anisotropyRotation: rotation,
+      // El mapeado de tonos neutro resta el reflejo de un material corriente: con menos, el color se satura
+      specularIntensity: 0.9,
+      specularColor: tint,
+    };
+  }
+
+  /** Pelo rapado: varias capas finas sobre el cuero cabelludo, siguiendo la línea del pelo. */
+  private buildBuzzCut(
+    params: CharacterParams,
+    bodyGeo: THREE.BufferGeometry,
+    eye: THREE.Vector3,
+    skeleton: THREE.Skeleton,
+    bindIdentity: THREE.Matrix4,
+    scale: number
+  ): THREE.Group {
+    const pos = bodyGeo.attributes.position;
+    const nor = bodyGeo.attributes.normal;
+    const uv = bodyGeo.attributes.uv;
+    const skinIndex = bodyGeo.attributes.skinIndex;
+    const skinWeight = bodyGeo.attributes.skinWeight;
+
+    // Altura de la línea del pelo respecto a los ojos según lo atrás que se esté (metros)
+    const line = [
+      [-0.2, -0.07], [-0.15, -0.065], [-0.125, -0.02], [-0.1, 0.012], [-0.088, -0.015],
+      [-0.07, -0.012], [-0.058, 0.03], [-0.035, 0.052], [0.0, 0.066], [0.05, 0.07],
+    ];
+    const hairline = (z: number) => {
+      let i = 1;
+      while (i < line.length - 1 && z > line[i][0]) i++;
+      const [z0, y0] = line[i - 1];
+      const [z1, y1] = line[i];
+      return y0 + (y1 - y0) * clamp01((z - z0) / (z1 - z0));
+    };
+    const density = new Float32Array(pos.count);
+    for (let i = 0; i < pos.count; i++) {
+      const dy = (pos.getY(i) - eye.y) / scale;
+      const dz = (pos.getZ(i) - eye.z) / scale;
+      if (dy < -0.09) continue;
+      const ear = Math.abs(pos.getX(i)) / scale > 0.0775 && dy < 0.03 && dz > -0.125;
+      if (!ear) density[i] = clamp01((dy - hairline(dz)) / 0.014 + 0.35);
+    }
+
+    const used = new Map<number, number>();
+    const source: number[] = [];
+    const indices: number[] = [];
+    const index = bodyGeo.index!.array;
+    for (let t = 0; t < index.length; t += 3) {
+      if (density[index[t]] + density[index[t + 1]] + density[index[t + 2]] <= 0) continue;
+      for (let k = 0; k < 3; k++) {
+        const v = index[t + k];
+        if (!used.has(v)) {
+          used.set(v, source.length);
+          source.push(v);
+        }
+        indices.push(used.get(v)!);
+      }
+    }
+    const pick = (attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, size: number) =>
+      source.flatMap((v) => Array.from({ length: size }, (_, k) => attr.getComponent(v, k)));
+
+    const group = new THREE.Group();
+    group.name = 'MPFB2_Hair_buzz';
+    const layers = 9;
+    const hairLength = 0.0045 * params.hair.length * scale;
+    const rest = pick(pos, 3);
+    const normals = pick(nor, 3);
+    for (let l = 0; l < layers; l++) {
+      const k = l / (layers - 1);
+      const geo = new THREE.BufferGeometry();
+      const lift = 0.0003 + k * hairLength;
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(rest.map((p, i) => p + normals[i] * lift), 3));
+      geo.setAttribute('restPosition', new THREE.Float32BufferAttribute(rest, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(pick(uv, 2), 2));
+      geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(pick(skinIndex, 4), 4));
+      geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(pick(skinWeight, 4), 4));
+      geo.setAttribute('density', new THREE.Float32BufferAttribute(source.map((v) => density[v]), 1));
+      // Transparencia por vértice para exportar: el dibujo de los pelos es un material propio de la app
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(source.flatMap((v) => [1, 1, 1, density[v]]), 4));
+      geo.setIndex(indices);
+      const mat = new THREE.MeshStandardMaterial({ color: params.hair.color, roughness: 0.8, transparent: true, depthWrite: false });
+      applyFuzz(mat, k);
+      mat.userData.role = 'hair';
+      const mesh = new THREE.SkinnedMesh(geo, mat);
+      mesh.name = `MPFB2_Hair_buzz_${l}`;
+      mesh.renderOrder = l + 1;
+      mesh.userData.exportRole = l === 3 ? 'fuzz' : 'skip';
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      mesh.bind(skeleton, bindIdentity);
+      group.add(mesh);
+    }
+    return group;
+  }
+
   private buildCc0HairMesh(
     hair: LoadedMpfb2Hair,
     params: CharacterParams,
@@ -1788,27 +1847,27 @@ export class Mpfb2HumanBuilder {
         color: 0xffffff,
         map: tintedMap,
         normalMap: hair.normalTex || undefined,
-        normalScale: hair.normalTex ? new THREE.Vector2(0.85, 0.85) : undefined,
-        roughness: Math.max(0.32, params.hair.roughness * 0.92),
-        metalness: 0.06,
-        sheen: 0.55,
-        sheenRoughness: 0.36,
-        sheenColor: baseColor.clone().lerp(new THREE.Color('#ffffff'), 0.38),
+        normalScale: hair.normalTex ? new THREE.Vector2(0.35, 0.35) : undefined,
+        ...this.hairFinish(params, 0),
+        // En las láminas rizadas las normales van muy cruzadas y el brillo alargado saca destellos blancos
+        ...(hair.normalTex ? { anisotropy: 0, specularIntensity: 0.7, roughness: 0.78 } : {}),
         alphaTest: meta.alphaMode === 'blend' ? 0.3 : 0,
+        // Suaviza las puntas recortadas con el antialiasing
+        alphaToCoverage: meta.alphaMode === 'blend',
         transparent: false,
         side: THREE.DoubleSide,
       });
     } else {
       mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        map: this.hairStrandTex,
-        bumpMap: this.hairStrandTex,
-        bumpScale: 0.0022,
-        roughness: Math.max(0.34, params.hair.roughness * 0.88),
-        metalness: 0.08,
-        sheen: 0.58,
-        sheenRoughness: 0.34,
-        sheenColor: baseColor.clone().lerp(new THREE.Color('#ffffff'), 0.35),
+        // Las mallas sin textura propia (pelo corto) tienen los mechones tumbados en su mapa
+        map: this.detail.strandU,
+        bumpMap: this.detail.strandU,
+        bumpScale: 1.6,
+        ...this.hairFinish(params, Math.PI / 2),
+        // Mechones macizos y facetados: el brillo alargado saca destellos blancos en los cantos
+        roughness: Math.max(0.7, params.hair.roughness),
+        anisotropy: 0,
         side: THREE.DoubleSide,
       });
     }
@@ -1832,12 +1891,8 @@ export class Mpfb2HumanBuilder {
 
     const hairMat = new THREE.MeshPhysicalMaterial({
       color: baseColor,
-      map: this.hairStrandTex,
-      roughness: params.hair.roughness,
-      metalness: 0.08,
-      sheen: 0.5,
-      sheenRoughness: 0.38,
-      sheenColor: baseColor.clone().lerp(new THREE.Color('#ffffff'), 0.32),
+      map: this.detail.strandV,
+      ...this.hairFinish(params, 0),
       side: THREE.DoubleSide,
     });
     hairMat.userData.role = 'hair';
@@ -2116,9 +2171,7 @@ export class Mpfb2HumanBuilder {
 
   public disposeGroup(group: THREE.Group): void {
     const shared = new Set<THREE.Texture>([
-      this.skinBumpTex,
-      this.fabricBumpTex,
-      this.hairStrandTex,
+      ...Object.values(this.detail),
       this.hairCardAlphaTex,
     ]);
     if (this.skinAlbedoTex) shared.add(this.skinAlbedoTex);
@@ -2163,10 +2216,10 @@ export class Mpfb2HumanBuilder {
     this.skinNormalFemaleTex?.dispose();
     this.skinNormalMaleTex?.dispose();
     this.sssTex?.dispose();
-    this.skinBumpTex.dispose();
+    Object.values(this.detail).forEach((t: THREE.Texture) => t.dispose());
+    this.lashGeometry?.dispose();
+    this.lashGeometry = null;
     this.eyeTex?.dispose();
-    this.fabricBumpTex.dispose();
-    this.hairStrandTex.dispose();
     this.hairCardAlphaTex.dispose();
     this.tintedHairTexCache.forEach((t) => t.dispose());
     this.tintedHairTexCache.clear();

@@ -87,7 +87,9 @@ Estudio web 3D interactivo para crear, esculpir, vestir y exportar personajes hu
     │   ├── studioEngine.ts           # Motor Three.js, cámara, luces, import/export y loop
     │   ├── mpfb2Builder.ts           # Cargador y constructor MPFB2/MakeHuman 2K + addons .mhclo + SSS
     │   ├── humanBuilder.ts           # Constructor procedural alternativo
-    │   ├── garmentLayers.ts          # Separa la prenda superior de la inferior donde se solapan
+    │   ├── garmentLayers.ts          # Ordena piel y prendas por capas y da grosor a los dobladillos
+    │   ├── eyelashes.ts              # Pestañas pelo a pelo
+    │   ├── surfaceDetail.ts          # Poros, tejidos, pliegues, mechones y pelo rapado
     │   └── proceduralTextures.ts     # Texturas procedurales (tela, cabello, sombra de contacto)
     └── lib/
         ├── companionBundle.ts        # Generador ZIP del servidor local FastAPI (SMPL-X + MICA)
