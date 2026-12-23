@@ -181,6 +181,8 @@ export class StudioEngine {
   private floorGrid: THREE.GridHelper;
   private contactShadow: THREE.Mesh;
   private characterGroup: THREE.Group | null = null;
+  /** Figuras sustituidas, pendientes de liberar cuando la nueva ya se haya dibujado. */
+  private retiredCharacters: Array<{ group: THREE.Group; builder: ParametricHumanBuilder | Mpfb2HumanBuilder }> = [];
   private importedGroup: THREE.Group | null = null;
   private importedOriginalMats = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
   private importedMorphBindings = new Map<string, Array<{ mesh: THREE.Mesh; index: number }>>();
@@ -396,21 +398,35 @@ export class StudioEngine {
       });
   }
 
-  private disposeCharacterGroup(): void {
+  /**
+   * Quita la figura de la escena sin liberarla todavía. Three.js destruye un shader al
+   * liberar su último material: si se libera antes de dibujar la figura nueva, hay que
+   * recompilarlos todos en cada paso de un deslizador.
+   */
+  private retireCharacterGroup(): void {
     if (!this.characterGroup) return;
     this.scene.remove(this.characterGroup);
-    if (this.activeCharacterEngine === 'mpfb2') {
-      this.mpfb2Builder.disposeGroup(this.characterGroup);
-    } else {
-      this.builder.disposeGroup(this.characterGroup);
-    }
+    this.retiredCharacters.push({
+      group: this.characterGroup,
+      builder: this.activeCharacterEngine === 'mpfb2' ? this.mpfb2Builder : this.builder,
+    });
     this.characterGroup = null;
+  }
+
+  private disposeRetiredCharacters(): void {
+    for (const { group, builder } of this.retiredCharacters) builder.disposeGroup(group);
+    this.retiredCharacters.length = 0;
+  }
+
+  private renderFrame(): void {
+    this.renderer.render(this.scene, this.camera);
+    if (this.retiredCharacters.length > 0) this.disposeRetiredCharacters();
   }
 
   public updateCharacter(params: CharacterParams): void {
     const prevPose = this.currentParams?.pose;
     this.currentParams = params;
-    this.disposeCharacterGroup();
+    this.retireCharacterGroup();
 
     const useMpfb2 = this.currentSettings.meshEngine === 'mpfb2' && this.mpfb2Builder.ready;
     this.activeCharacterEngine = useMpfb2 ? 'mpfb2' : 'procedural';
@@ -938,7 +954,7 @@ export class StudioEngine {
   public capturePng(): Promise<Blob> {
     return new Promise((resolve, reject) => {
       // Synchronously render right before capture because drawing buffer clears each frame
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       this.renderer.domElement.toBlob(
         (blob) => {
           if (blob) resolve(blob);
@@ -1032,7 +1048,7 @@ export class StudioEngine {
       }
 
       this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
 
       if (needsNext || this.renderDirty) {
         this.renderDirty = false;
@@ -1070,7 +1086,7 @@ export class StudioEngine {
       this.renderDirty = false;
       if (this.disposed) return;
       this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       const done = () => {
         this.renderBusy = false;
         if (this.renderDirty) this.requestRender();
@@ -1088,7 +1104,8 @@ export class StudioEngine {
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
-    this.disposeCharacterGroup();
+    this.retireCharacterGroup();
+    this.disposeRetiredCharacters();
     this.clearImportedModel(false);
     this.builder.dispose();
     this.mpfb2Builder.dispose();
